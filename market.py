@@ -59,6 +59,7 @@ class Market:
             with urlopen(Request(url,headers={"User-Agent":"TBH-Assistant/0.10","Accept":"application/json"}),timeout=8) as response:
                 cached_rows=parse(json.loads(response.read(1000000)))
         except HTTPError as exc:
+            exc.close()
             if exc.code==429:
                 self.next_request=time.monotonic()+60
                 message="Steam 请求受限，请稍后重试"

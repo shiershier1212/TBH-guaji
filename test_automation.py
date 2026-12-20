@@ -43,6 +43,56 @@ class Flow(unittest.TestCase):
                 self.assertIsNone(e.step(with_items(self.base,self.toggle)))
             self.assertEqual(e.opened,1)
 
+    def test_button_opens_cleans_rechecks_then_stops(self):
+        from unittest.mock import Mock
+        cfg=Settings(gear=True,all_at_once=True,boss=True,smart=True,quiet=True)
+        monitor=Mock(flags=[Mock(get=Mock(return_value=v)) for v in app.asdict(cfg).values()])
+        app.Monitor.arm(monitor,True)
+        session=monitor.activate.call_args.args[0]
+        self.assertIsNone(session.quiet)
+        e=session.engine
+        stash=with_items(self.stash,self.toggle)
+        empty=with_items(self.base,self.toggle)
+        self.assertTrue(self.send(e,self.box,"open").right)
+        e.saw_open=True
+        e.step(stash)
+        self.send(e,stash,"store")
+        e.step(stash)
+        self.send(e,empty,"fill")
+        for _ in range(4):
+            e.step(empty)
+        self.send(e,self.box,"open")
+        e.saw_open=True
+        e.step(empty)
+        self.assertIsNone(e.step(empty))
+        self.assertTrue(e.halted)
+        self.assertEqual((e.opened,e.deposits,e.rounds,e.wake_at),(2,1,1,0))
+
+    def test_once_full_then_retry(self):
+        e=Engine(Settings(),once=True)
+        stash=with_items(self.stash,self.toggle)
+        self.send(e,self.box,"open")
+        e.step(with_items(stash,self.full))
+        self.send(e,stash,"store")
+        e.step(stash)
+        e.step(stash)
+        self.assertFalse(self.send(e,self.box,"open").right)
+        e.saw_open=True
+        e.step(stash)
+        e.step(stash)
+        self.assertTrue(e.halted)
+        self.assertEqual(e.deposits,1)
+
+    def test_only_boxes_button_and_single_store_shortcut(self):
+        from unittest.mock import Mock
+        monitor=Mock(flags=[Mock(get=Mock(return_value=False)) for _ in app.asdict(Settings())])
+        app.Monitor.arm(monitor,True)
+        e=monitor.activate.call_args.args[0].engine
+        self.assertTrue(e.boxes_only)
+        self.send(e,self.box,"open")
+        stash=with_items(self.stash,self.toggle,*self.box.items)
+        self.send(app.shortcut_session(2,True).engine,stash,"store")
+
     def test_ordinary_deposit_and_small_tail(self):
         e=Engine(Settings(store=True,gear=True,all_at_once=True))
         stash=with_items(self.stash,self.toggle)

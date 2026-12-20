@@ -15,6 +15,7 @@ class Settings:
     all_at_once: bool = False
     boss: bool = False
     smart: bool = False
+    quiet: bool = False
 
 
 @dataclass(frozen=True)
@@ -196,8 +197,9 @@ def similar(a,b):
 
 
 class Engine:
-    def __init__(self,settings=Settings(),manual=False,boxes_only=False):
+    def __init__(self,settings=Settings(),manual=False,boxes_only=False,*,once=False):
         self.settings=settings
+        self.once=once
         self.boxes_only=boxes_only
         self.state="observe"
         self.pending=None
@@ -235,7 +237,7 @@ class Engine:
         self.opened=self.deposits=self.fused=0
         self.estimated=self.orange_opens=self.returned=self.boss_entries=0
         self.next_probe=0.
-        self.wake_reason=""
+        self.key_probe=True
         self.store_before=None
         self.store_changes=0
         self.skipped=set()
@@ -425,7 +427,7 @@ class Engine:
         self.state="rest"
         self.wake_at=now+600
         self.next_probe=now+5
-        self.wake_reason=""
+        self.key_probe=not reason or "钥匙已耗尽" in reason
         self.wait(f"第 {self.rounds} 回合结束 · {reason}10 分钟后继续")
 
     def check_boss(self,v,now):
@@ -552,7 +554,7 @@ class Engine:
             self.map_scrolls=0
             self.entry_failed=False
             self.resume_boxes=False
-        if self.settings.boss and not self.manual:
+        if self.settings.boss and not (self.manual or self.once):
             stage=v.stage()
             if stage and stage[0]!="scroll":
                 self.boss_active=stage[0]=="boss"
@@ -604,9 +606,12 @@ class Engine:
                     return self.check_boss(v,now)
                 self.need_store=(self.settings.store and "仓库" not in self.skipped and not self.batch.stored and
                                  bool(v.find("panel","仓库") or v.find("entry","仓库入口")
-                                      or (not v.find("panel") and not v.find("entry") and not self.settings.boss)))
+                                      or (not v.find("panel") and not v.find("entry") and (self.once or not self.settings.boss))))
                 if self.need_store or (self.need_clean and self.types and "魔方" not in self.skipped):
                     self.state="clean"
+                elif self.once:
+                    self.rounds+=1
+                    return self.halt("本轮整理结束"+(" · 部分任务跳过" if self.skipped else ""))
                 elif self.settings.boss:
                     return self.check_boss(v,now)
                 else:

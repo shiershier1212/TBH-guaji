@@ -26,6 +26,39 @@ def stop_key():
     return bool(api.GetAsyncKeyState(con.VK_F8) & 0x8000)
 
 
+class QuietInput:
+    """Keep only Windows' last input timestamp, never key values or text."""
+    def __init__(self):
+        self.release()
+
+    def release(self):
+        self.stamp=None
+        self.origin=None
+
+    def check(self):
+        stamp=api.GetLastInputInfo()
+        if self.stamp is not None and self.stamp!=stamp:
+            self.release()
+        if self.stamp is None:
+            idle=(api.GetTickCount()-stamp)&0xffffffff
+            if idle<30000:
+                raise Inactive(f"低打扰 · 等待键鼠空闲 {(30999-idle)//1000} 秒")
+            self.origin=api.GetCursorPos()
+            self.stamp=stamp
+
+    def own_input(self):
+        self.stamp=api.GetLastInputInfo()
+
+    def restore(self,window,cursor):
+        try:
+            if (self.origin is not None and self.origin!=cursor and window
+                    and gui.GetForegroundWindow()==window[0] and not stop_key()
+                    and api.GetCursorPos()==cursor and api.GetLastInputInfo()==self.stamp):
+                api.SetCursorPos(self.origin)
+        finally:
+            self.release()
+
+
 def ensure_front(window, target, point=None):
     h,x,y,w,height=window
     if gui.GetForegroundWindow()!=h:
@@ -42,7 +75,7 @@ def ensure_front(window, target, point=None):
             raise RuntimeError("点击区域被遮挡或在游戏外")
 
 
-def click(window, action, frame, target, initial):
+def click(window, action, frame, target, initial, quiet=None):
     import mss
     ensure_front(window,target)
     hwnd,x,y,w,h=window
@@ -58,7 +91,11 @@ def click(window, action, frame, target, initial):
         raise FrameChanged("窗口与屏幕不一致，未点击")
     if api.GetCursorPos()!=initial:
         raise PointerMoved(initial)
+    if quiet:
+        quiet.check()
     api.SetCursorPos(dest)
+    if quiet:
+        quiet.own_input()
     # Unity's transparent overlay only accepts mouse hits after hover.
     for _ in range(12):
         time.sleep(.04)
@@ -73,8 +110,12 @@ def click(window, action, frame, target, initial):
     ensure_front(window,target,action.point)
     if api.GetCursorPos()!=dest:
         raise PointerMoved(dest)
+    if quiet:
+        quiet.check()
     if action.key=="scroll":
         api.mouse_event(con.MOUSEEVENTF_WHEEL,0,0,120,0)
+        if quiet:
+            quiet.own_input()
         return dest
     down,up=((con.MOUSEEVENTF_RIGHTDOWN,con.MOUSEEVENTF_RIGHTUP) if action.right
              else (con.MOUSEEVENTF_LEFTDOWN,con.MOUSEEVENTF_LEFTUP))
@@ -83,4 +124,6 @@ def click(window, action, frame, target, initial):
         time.sleep(.035)
     finally:
         api.mouse_event(up,0,0)
+    if quiet:
+        quiet.own_input()
     return dest

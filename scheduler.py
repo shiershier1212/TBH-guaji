@@ -2,14 +2,14 @@
 from dataclasses import dataclass
 
 
-def wake_reason(view, settings):
+def wake_reason(view, settings, key_probe=True, blocked=()):
     """Rest probes only request a fresh round. No click is authorized here."""
     if not view.value("toggle") or view.find("animation"):
         return ""
     if view.find("full") and (settings.gear or settings.jewels or settings.store):
         return "背包已满"
     for item in view.items:
-        if item.kind!="chest" or item.score<.87 or not item.value:
+        if item.kind!="chest" or item.score<.87 or not item.value or item.label[:1] in blocked:
             continue
         if item.label.startswith("橙"):
             return "首领宝箱待领"
@@ -19,7 +19,7 @@ def wake_reason(view, settings):
         stage=view.stage()
         if stage and stage[0]=="boss":
             return "检测到 3-10 战斗"
-        if view.has_keys():
+        if key_probe and view.has_keys():
             return "检测到可用钥匙"
     return ""
 
