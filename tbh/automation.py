@@ -235,6 +235,7 @@ class Engine:
         self.pending=None
         self.waits=0
         self.halted=False
+        self.retry_view=False
         self.message="等待游戏画面"
         self.need_clean=True
         self.batch=Round()
@@ -265,6 +266,9 @@ class Engine:
         self.saw_open=False
         self.opened=self.deposits=self.fused=0
         self.estimated=self.orange_opens=self.returned=self.boss_entries=0
+        self.recoveries=self.plague_done=0
+        for key, *_ in FILL_TYPES:
+            setattr(self,key+"_groups",0)
         self.plague_phase="idle"
         self.plague_start=self.plague_sent_at=0
         self.plague_waits=self.empty_reads=0
@@ -297,6 +301,10 @@ class Engine:
                 self.halt(self.warning)
         if self.manual and not self.halted and not self.types:
             self.halt(self.warning)
+
+    def missing_view(self,reason):
+        self.retry_view=True
+        self.halt(reason)
 
     def halt(self,reason):
         self.halted=True
@@ -457,6 +465,10 @@ class Engine:
                 return False
             if self.state=="return":
                 self.returned+=1
+                for category,label,*_ in FILL_TYPES:
+                    if label==a.data:
+                        attr=category+"_groups"
+                        setattr(self,attr,getattr(self,attr)+1)
             if self.exhausted:
                 self.next_type()
             else:
@@ -516,6 +528,8 @@ class Engine:
             return self.halt("当前仍在 3-10，未切换瘟疫之地")
         if stage and stage[0]=="farm":
             if self.plague_phase in ("return","active","entering"):
+                if self.plague_cleared or self.plague_phase=="active":
+                    self.plague_done+=1
                 self.plague_phase="done"
                 self.map_scrolls=0
                 return self.wait("已确认返回 3-9"+(" · "+self.plague_note if self.plague_note else ""))
@@ -630,13 +644,14 @@ class Engine:
                     return self.halt("未能重新打开魔方，保留当前物品")
                 return self.wait("等待魔方重新打开")
             self.reopening=False
+            self.recoveries+=1
             self.reopen_waits=0
         if not v.origin and (self.state in ("filled","return") or
                              (self.pending and self.pending.key in ("fill","merge","back"))):
             entry=v.find("entry","魔方入口")
             if entry:
                 return v.action("reopen","重新打开魔方并核对原操作",entry)
-            return self.halt("魔方面板丢失，找不到入口")
+            return self.missing_view("魔方面板丢失，找不到入口")
         if (v.origin and v.value("cube") is None and not self.dropdown
                 and ((self.pending and self.pending.key in ("fill","merge","back"))
                      or (not self.pending and self.state in ("clean","filled","return")
@@ -781,7 +796,7 @@ class Engine:
                 if self.missing>=2:
                     return v.action("expand","展开菜单",toggle)
                 return self.wait("复核菜单是否收起")
-            return self.halt("找不到战斗区和菜单")
+            return self.missing_view("找不到战斗区和菜单")
         self.missing=0
         if self.need_store and not self.stored and "仓库" not in self.skipped:
             return self.deposit(v)
@@ -851,7 +866,7 @@ class Engine:
                 if self.missing>=2:
                     return v.action("expand","展开菜单",toggle)
                 return self.wait("复核菜单是否收起")
-            return self.halt("未找到游戏面板和菜单")
+            return self.missing_view("未找到游戏面板和菜单")
         self.missing=0
         panel=v.find("panel","仓库")
         if not panel:

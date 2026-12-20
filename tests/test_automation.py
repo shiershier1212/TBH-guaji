@@ -318,6 +318,7 @@ class Flow(unittest.TestCase):
             self.assertIsNone(e.step(mixed))
             self.assertTrue(e.halted)
             self.assertEqual(e.returned,1)
+            self.assertEqual(getattr(e,key+"_groups"),1)
 
     def test_unknown_grid_recovers_without_click(self):
         e=Engine(Settings(store=False,gear=True),True)

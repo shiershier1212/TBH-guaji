@@ -91,6 +91,7 @@ class PlagueTests(unittest.TestCase):
         for _ in range(3):
             self.assertIsNone(e.step(self.farm))
         self.assertEqual(e.state,"rest")
+        self.assertEqual(e.plague_done,1)
 
     def test_auto_return_before_boss(self):
         with patch.object(self.farm,"has_keys",return_value=True):

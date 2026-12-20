@@ -9,6 +9,8 @@ from dataclasses import asdict
 from .scheduler import delay_ms,wake_reason
 from .history import History
 from .pages import Pages
+from .support import Preferences, Recovery
+from . import updates
 from .panel_help import PanelHelp
 from .presets import Presets, parse_options
 from datetime import datetime
@@ -37,7 +39,7 @@ OBSERVE_INTERVAL = 5.0
 log = logging.getLogger("monitor")
 DATA_DIR = Path(os.getenv("LOCALAPPDATA") or Path.home()) / "TBH-guaji"
 ERROR_DIR = DATA_DIR / "errors"
-VERSION="0.13.2"
+VERSION="0.14.0"
 SCALES=["自动"]+[f"{n}%" for n in SCALE_STEPS]
 
 
@@ -148,6 +150,10 @@ def window_frame(hwnd,w,h):
         win.DeleteObject(bitmap.GetHandle())
 
 
+class CaptureFailure(RuntimeError):
+    pass
+
+
 def fetch(path, scale,fast=False,hint=1.0):
     if path:
         frame = read(path)
@@ -175,11 +181,11 @@ def fetch(path, scale,fast=False,hint=1.0):
     if automatic:
         scale=detect_scale(frame,hint)
         if scale is None and not path:
-            raise controls.Inactive("未定位菜单开关，等待重新校准或手动选择缩放")
+            raise CaptureFailure("未定位菜单开关，等待重新校准或手动选择缩放")
         scale=scale or 1.0
     findings = analyze(frame,scale,fast=fast)
     if automatic and not path and not any(i.kind=="toggle" and i.value for i in findings):
-        raise controls.Inactive("缩放未通过战斗区复核，等待重新校准")
+        raise CaptureFailure("缩放未通过战斗区复核，等待重新校准")
     if not path and target()!=before:
         raise controls.Inactive("前台窗口已变化")
     info={"raw":frame,"scale":scale}
@@ -234,6 +240,8 @@ def opening_feedback(window,point,scale,original):
 class Session:
     def __init__(self,settings,manual=False,boxes_only=False,*,once=False):
         self.engine=Engine(settings,manual,boxes_only,once=once)
+        self.recovery=Recovery()
+        self.started_at=time.monotonic()
         self.quiet=controls.QuietInput() if settings.quiet and not (manual or boxes_only or once) else None
         self.scale=None
         self.bound=None
@@ -402,6 +410,11 @@ class Monitor:
         self.worker=ThreadPoolExecutor(max_workers=1)
         self.history=History(DATA_DIR)
         self.pages=Pages(root,self.history)
+        self.support_path=DATA_DIR/"support.json"
+        self.prefs=Preferences.load(self.support_path)
+        self.release=None
+        self.job=None
+        self.update_status="未检查更新"
         self.current=self.pic=self.session=self.planned=None
         self.epoch=self.frames=0
         self.live=False
@@ -454,6 +467,8 @@ class Monitor:
               padx=10,pady=3).pack(side="left")
         button(head,"停止   F8",self.stop,96,34,"#39262b",RED,"#552e36").pack(side="right")
         button(head,"定时观察",lambda:self.start(None),94,34).pack(side="right",padx=10)
+        self.settings_button=button(head,"设置与更新",self.support,88,34)
+        self.settings_button.pack(side="right",padx=(8,0))
         button(head,"收至托盘",self.minimize,90,34).pack(side="right")
         ui.CTkSwitch(head,text="调试预览",font=(FONT,13),width=108,variable=self.debug,
                      command=self.toggle_preview,progress_color=GOLD,button_color=TEXT,
@@ -643,6 +658,134 @@ class Monitor:
         root.bind("<Right>",lambda e:self.step(1) if not self.session else None)
         self.start(None)
         self.watch()
+        if self.prefs.updates:
+            root.after(1500,lambda:self.check_update() if self.prefs.updates else None)
+
+    def support(self):
+        import webbrowser
+        from .pages import label,button
+        w=getattr(self,"support_window",None)
+        if w and w.winfo_exists():
+            w.deiconify()
+            w.lift()
+            return
+        w=self.support_window=ui.CTkToplevel(self.root,fg_color=BG)
+        w.title("TBH · 设置与更新")
+        w.geometry("570x630")
+        w.minsize(490,460)
+        body=ui.CTkScrollableFrame(w,fg_color=BG)
+        body.pack(fill="both",expand=True,padx=16,pady=12)
+        def title(text):
+            label(body,text,17,TEXT,True).pack(anchor="w",pady=(12,5))
+        def switch(key,text):
+            var=tk.BooleanVar(master=w,value=getattr(self.prefs,key))
+            def change():
+                setattr(self.prefs,key,var.get())
+                try:
+                    self.prefs.save(self.support_path)
+                except OSError:
+                    self.report("设置仅本次生效，无法写入本机配置",RED)
+            ui.CTkSwitch(body,text=text,variable=var,command=change,font=(FONT,13),
+                         progress_color=ACCENT).pack(anchor="w",pady=4)
+        title("故障恢复")
+        switch("recover","画面采集或菜单定位失败后，最多重新识别 3 次")
+        label(body,"依次等待 2、5、10 秒。合成结果不明时仍会停止。",12).pack(anchor="w")
+        title("Windows 桌面通知")
+        switch("notify","任务异常停止或连续三轮有宝箱却未能领取")
+        switch("keys","3-10 钥匙已耗尽")
+        switch("plague","瘟疫之地结束并确认返回 3-9")
+        switch("hourly","每小时发送一次本次任务的收益摘要")
+        title("版本与更新    v"+VERSION)
+        switch("updates","启动时向 GitHub 检查正式版本")
+        row=ui.CTkFrame(body,fg_color="transparent")
+        row.pack(fill="x",pady=8)
+        self.check_btn=button(row,"检查更新",self.check_update)
+        self.check_btn.pack(side="left")
+        self.download_btn=button(row,"下载并校验",self.download_update)
+        self.download_btn.pack(side="left",padx=8)
+        button(row,"发布页面",lambda:webbrowser.open(updates.RELEASES)).pack(side="left")
+        self.update_label=label(body,"",13,ACCENT,wraplength=430,justify="left")
+        self.update_label.pack(anchor="w")
+        title("免责声明")
+        label(body,"本工具为非官方项目。自动操作会控制鼠标，可能违反游戏规则或影响账号。合成无法撤销，连刷会消耗钥匙。请先锁定珍贵物品，核对物品来源和等级过滤。F8 只停止助手，游戏内战斗可能继续。",13,
+              wraplength=430,justify="left").pack(anchor="w",pady=(0,10))
+        self.notes=label(body,"",12,wraplength=430,justify="left")
+        self.notes.pack(anchor="w")
+        self.update_panel()
+        w.after(100,w.lift)
+
+    def update_panel(self):
+        self.settings_button.configure(text="发现新版" if self.release else "设置与更新")
+        if not getattr(self,"support_window",None) or not self.support_window.winfo_exists():
+            return
+        self.check_btn.configure(state="disabled" if self.job else "normal")
+        ready=self.release and self.release.url and not self.job and not self.session
+        self.download_btn.configure(state="normal" if ready else "disabled")
+        self.update_label.configure(text=self.update_status)
+        self.notes.configure(text=("更新说明 · "+self.release.tag+"\n"+self.release.notes) if self.release else "")
+
+    def download_update(self):
+        if self.job or self.session or not self.release:
+            return
+        folder=filedialog.askdirectory(parent=self.support_window,title="选择新版保存目录")
+        if folder and not self.session and not self.job:
+            self.update_status="正在下载并校验 SHA256…"
+            self.job=self.pages.network.submit(updates.download,self.release,folder)
+            self.update_panel()
+        self.poll_update(True)
+
+    def check_update(self):
+        if self.job:
+            return
+        self.update_status="正在连接 GitHub…"
+        self.job=self.pages.network.submit(updates.latest,VERSION)
+        self.update_panel()
+        self.poll_update(False)
+
+    def poll_update(self,downloading):
+        if not self.job.done():
+            self.root.after(300,self.poll_update,downloading)
+            return
+        try:
+            result=self.job.result()
+            if downloading:
+                self.update_status="校验通过。请退出旧版后手动启动 "+str(result)
+            else:
+                self.release=result
+                self.update_status="当前已是最新版本" if not result else "发现新版 "+result.tag
+                if result and not result.url:
+                    self.update_status+=" · 缺少可校验的安装包，请查看发布页面"
+        except Exception as exc:
+            self.update_status=("下载失败" if downloading else "检查失败")+" · "+str(exc)[:140]
+            log.warning("%s",self.update_status)
+        self.job=None
+        self.update_panel()
+
+    def notify(self,text):
+        try:
+            self.tray.notify(text)
+        except Exception:
+            log.warning("桌面通知失败",exc_info=True)
+
+    def fault(self,reason):
+        self.stop(reason)
+        if self.prefs.notify and reason!="F8 已停止":
+            self.notify("任务停止 · "+reason)
+
+    def retry_capture(self,reason):
+        s=self.session
+        delay=s.recovery.retry() if self.prefs.recover else None
+        if delay is None:
+            return False
+        if self.planned:
+            s.engine=self.planned[1]
+            self.planned=None
+        s.suspend(reason)
+        self.history.update(s.engine,True)
+        self.show("mode","重新识别",GOLD)
+        self.report(f"{reason} · {delay//1000} 秒后重试 {s.recovery.attempts}/3",GOLD)
+        self.root.after(delay,self.request,self.epoch)
+        return True
 
     def expected_source(self):
         if self.session:
@@ -824,6 +967,11 @@ class Monitor:
             self.restore()
         if self.session and controls.stop_key():
             self.stop("F8 已停止")
+        if self.session:
+            s=self.session
+            report=s.recovery.report(time.monotonic()-s.started_at,s.engine)
+            if report and self.prefs.hourly:
+                self.notify(report)
         foreground=win32gui.GetForegroundWindow()
         try:
             available=(not self.session and self.current is None and not controls.stop_key()
@@ -879,6 +1027,7 @@ class Monitor:
         self.epoch+=1
         self.live=False
         self.session=self.planned=None
+        self.update_panel()
         self.show("mode","已停止",RED)
         self.report(why,RED)
         for opt in self.options+[self.go,self.clean]:
@@ -909,10 +1058,13 @@ class Monitor:
     def start(self,path,session=None):
         self.finish_history()
         if session:
-            self.history.begin()
+            engine=session.engine
+            mode="单项任务" if engine.manual or engine.boxes_only else self.profile.get()
+            self.history.begin(mode+(" · 单轮" if engine.once else ""))
         self.epoch+=1
         self.current=path
         self.session=session
+        self.update_panel()
         self.planned=None
         self.feedback=None
         self.live=path is None
@@ -972,11 +1124,11 @@ class Monitor:
                 except controls.Inactive as err:
                     return self.pause_input(err)
                 except RuntimeError as err:
-                    return self.stop(str(err))
+                    return self.fault(str(err))
                 if win32gui.GetForegroundWindow()!=window[0]:
                     return self.pause_input("等待游戏回到前台 · F8 停止")
             if s.bound and not win32gui.IsWindow(s.bound[0]):
-                return self.stop("游戏窗口已关闭")
+                return self.fault("游戏窗口已关闭")
             if s.bound and win32gui.GetForegroundWindow()!=s.bound[0]:
                 return self.pause_input("等待游戏回到前台 · F8 停止")
             if s.quiet:
@@ -996,8 +1148,13 @@ class Monitor:
               and self.session.engine.grid_waits<2
               and not (self.session.engine.pending and self.session.engine.waits==3))
         def capture(path,scale,feedback):
-            opened=opening_feedback(*feedback) if feedback else False
-            pic,items=fetch(path,scale,fast,hint)
+            try:
+                opened=opening_feedback(*feedback) if feedback else False
+                pic,items=fetch(path,scale,fast,hint)
+            except controls.Inactive:
+                raise
+            except (OSError,RuntimeError,cv.error,win32gui.error) as exc:
+                raise CaptureFailure(str(exc)) from exc
             pic.info["opened"]=opened
             pic.info["probe"]=probing
             return pic,items
@@ -1053,7 +1210,9 @@ class Monitor:
             if self.session:
                 s=self.session
                 e=s.engine
+                previous_plague=e.plague_done
                 if pic.info.get("probe"):
+                    s.recovery.captured(e)
                     blocked={name for name,until in e.retry_at.items() if until>time.monotonic()}
                     reason=wake_reason(View(info["raw"],items,self.factor),e.settings,e.key_probe,blocked)
                     if reason and win32gui.GetForegroundWindow()==info["window"][0]:
@@ -1074,6 +1233,15 @@ class Monitor:
                     e=s.engine
                 else:
                     self.planned=s.process(pic,items,self.factor)
+                if e.halted and e.retry_view is True:
+                    if self.retry_capture(e.message):
+                        e.halted=e.retry_view=False
+                        return
+                if not e.halted and not s.waiting and not self.planned:
+                    if s.recovery.captured(e):
+                        self.report("画面已恢复，继续原任务")
+                    if e.plague_done!=previous_plague and self.prefs.plague:
+                        self.notify("瘟疫之地已结束，已确认返回 3-9")
                 if s.waiting and not e.halted and not s.pause_until:
                     return self.pause_input(s.note)
                 self.history.update(e,bool(s.pause_until))
@@ -1097,7 +1265,9 @@ class Monitor:
                     if not e.message.startswith("本轮整理结束") and "单独开箱结束" not in e.message and not e.message.endswith("本轮跳过"):
                         save_error(e.message,info,items,self.factor,e.state)
                     self.refresh(items)
-                    return self.stop(e.message)
+                    if e.message in ("本轮整理结束","单独开箱结束","背包已满，单独开箱结束"):
+                        return self.stop(e.message)
+                    return self.fault(e.message)
                 self.report(s.note,GOLD)
                 if self.planned:
                     delay=10
@@ -1105,6 +1275,8 @@ class Monitor:
                     self.show("mode","鼠标暂停",GOLD)
                     delay=150
                 elif e.state=="rest":
+                    for message in s.recovery.end_round(e,self.prefs):
+                        self.notify(message)
                     if s.quiet:
                         s.quiet.restore(s.bound,s.cursor)
                     s.bound=s.cursor=None
@@ -1126,6 +1298,8 @@ class Monitor:
                 self.report(str(err),GOLD)
                 self.root.after(5000,self.request,epoch)
                 return
+            if self.session and isinstance(err,CaptureFailure) and self.retry_capture(str(err)):
+                return
             log.exception("操作中止")
             if self.live and self.last_error!=str(err):
                 self.last_error=str(err)
@@ -1135,7 +1309,7 @@ class Monitor:
             self.refresh([])
             self.show("stamp",time.strftime("%H:%M:%S")+" · 采集未完成")
             if self.session:
-                return self.stop(str(err))
+                return self.fault(str(err))
             self.report(str(err),RED)
         if self.live:
             if delay is None:

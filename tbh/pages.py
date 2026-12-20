@@ -4,6 +4,7 @@ import sqlite3
 import webbrowser
 import customtkinter as ui
 from .market import Market,link
+from .vision import FILL_TYPES
 
 BG="#101115"
 PANEL="#1b1d23"
@@ -21,6 +22,11 @@ def label(parent,text,size=13,color=MUTED,bold=False,**kw):
 def button(parent,text,command):
     return ui.CTkButton(parent,text=text,command=command,width=104,height=32,
                         fg_color="#28463f",hover_color="#355b51",font=(FONT,13))
+
+
+def hourly(total,field):
+    active=total["elapsed"]-total["paused"]
+    return f'{total[field]*3600/active:.1f}' if active>=60 else "—"
 
 
 def duration(seconds):
@@ -59,21 +65,23 @@ class Pages:
         bar.pack(fill="x",padx=24)
         body=ui.CTkScrollableFrame(w,fg_color=BG)
         body.pack(fill="both",expand=True,padx=18,pady=12)
-        note=label(w,"运行时长含回合休息与暂停。件数按可见格变化估算，无法覆盖游戏自动领取或隐藏掉落。",12)
+        note=label(w,"效率扣除暂停，包含回合休息。满 1 分钟后显示。领取件数为估算，旧版记录没有分类明细。",12)
         note.pack(pady=(0,14))
         def draw(scope):
             for child in body.winfo_children():
                 child.destroy()
             try:
                 t,days=self.history.summary(scope)
+                profiles=self.history.profiles(scope)
             except (RuntimeError,sqlite3.Error) as exc:
                 label(body,"统计不可用 · "+str(exc),13,GOLD).pack()
                 return
-            rate=t["estimated"]*3600/t["elapsed"] if t["elapsed"]>=60 else None
             cells=[("运行时长",duration(t["elapsed"])),("暂停等待",duration(t["paused"])),
-                   ("完成回合",t["rounds"]),("估算件 / 小时",f"{rate:.1f}" if rate is not None else "—"),
+                   ("完成回合",t["rounds"]),("估算件 / 小时",hourly(t,"estimated")),
                    ("开箱操作",t["opened"]),("估算领取件数",t["estimated"]),
-                   ("合成成品回包",t["returned"]),("材料变化 / 尝试",f"{t['store_changes']} / {t['deposits']}")]
+                   ("合成成品回包",t["returned"]),("材料变化 / 尝试",f"{t['store_changes']} / {t['deposits']}"),
+                   ("开箱操作 / 小时",hourly(t,"opened")),("回包组 / 小时",hourly(t,"returned")),
+                   ("瘟疫结束返回",t["plague_done"]),("成功恢复",t["recoveries"])]
             grid=ui.CTkFrame(body,fg_color="transparent")
             grid.pack(fill="x")
             for i,(title,value) in enumerate(cells):
@@ -82,7 +90,15 @@ class Pages:
                 tile.grid(row=i//4,column=i%4,sticky="ew",padx=4,pady=4)
                 label(tile,title).pack(anchor="w",padx=13,pady=(8,0))
                 label(tile,str(value),19,GREEN,True).pack(anchor="w",padx=13,pady=(0,10))
+            detail="    ".join(f"{name} {t[key+'_groups']} 组" for key,name,*_ in FILL_TYPES)
+            label(body,"成品回包    "+detail,13,"white",True).pack(anchor="w",padx=6,pady=(10,0))
             label(body,f"已确认进入 3-10 共 {t['boss_entries']} 次     ·     橙箱操作 {t['orange_opens']} 次     ·     连刷场次和钥匙消耗未计入",12,GOLD).pack(anchor="w",padx=6,pady=8)
+            if profiles:
+                label(body,"方案对比    /    同名方案合并统计",14,"white",True).pack(anchor="w",padx=6)
+                for p in profiles:
+                    active=duration(p["elapsed"]-p["paused"])
+                    text=f"{p['name']}    ·    有效 {active}    ·    估算 {hourly(p,'estimated')} 件/时    ·    回包 {hourly(p,'returned')} 组/时"
+                    label(body,text,13,wraplength=600,justify="left").pack(anchor="w",padx=6,pady=2)
             label(body,"每天估算领取件数    /    最近 7 个有记录的日期",14,"white",True).pack(anchor="w",padx=6)
             if not days:
                 label(body,"尚无记录，开始挂机或单项任务后自动统计").pack(pady=18)

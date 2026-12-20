@@ -7,6 +7,10 @@ from uuid import uuid4
 
 COUNTERS=("opened","estimated","orange_opens","returned","store_changes",
           "deposits","boss_entries","rounds")
+BASE=COUNTERS+("elapsed","paused")
+EXTRA=("recoveries","plague_done",
+          "gear_groups","materials_groups","jewels_groups","reliquaries_groups","relics_groups")
+COUNTERS+=EXTRA
 FIELDS=COUNTERS+("elapsed","paused")
 log=logging.getLogger("monitor")
 
@@ -22,14 +26,18 @@ class History:
             self.db=sqlite3.connect(self.path,timeout=.1)
             self.db.row_factory=sqlite3.Row
             self.db.execute("CREATE TABLE IF NOT EXISTS runs (id TEXT, day TEXT, started TEXT, "+
-                            ", ".join(f+" INTEGER" for f in FIELDS)+", PRIMARY KEY(id,day))")
+                            ", ".join(f+" INTEGER" for f in BASE)+", PRIMARY KEY(id,day))")
+            # Keep runs compatible with older EXEs that insert rows by position.
+            self.db.execute("CREATE TABLE IF NOT EXISTS details (id TEXT, day TEXT, profile TEXT, "+
+                            ", ".join(f+" INTEGER" for f in EXTRA)+", PRIMARY KEY(id,day))")
             row=self.db.execute("SELECT id FROM runs ORDER BY started DESC LIMIT 1").fetchone()
             self.current=row[0] if row else None
         except (OSError,sqlite3.Error) as exc:
             self.error=str(exc)
             log.warning("统计不可用 %s",exc)
 
-    def begin(self):
+    def begin(self,profile="未分类"):
+        self.profile=profile
         self.current=uuid4().hex
         self.active=True
         self.started=datetime.now().isoformat()
@@ -73,17 +81,20 @@ class History:
         try:
             with self.db:
                 for day,values in self.buffer.items():
-                    self.db.execute("INSERT INTO runs VALUES ("+",".join("?" for _ in range(len(FIELDS)+3))+
-                                    ") ON CONFLICT(id,day) DO UPDATE SET "+
-                                    ",".join(f"{k}={k}+excluded.{k}" for k in FIELDS),
-                                    (self.current,day,self.started,*values))
+                    counts=dict(zip(FIELDS,values))
+                    for table,fields,meta in (("runs",BASE,self.started),("details",EXTRA,self.profile)):
+                        placeholders=",".join("?" for _ in range(len(fields)+3))
+                        increments=",".join(f"{k}={k}+excluded.{k}" for k in fields)
+                        self.db.execute(f"INSERT INTO {table} VALUES ({placeholders}) "
+                                        f"ON CONFLICT(id,day) DO UPDATE SET {increments}",
+                                        (self.current,day,meta,*(counts[k] for k in fields)))
             self.buffer.clear()
             self.flushed=time.monotonic()
         except sqlite3.Error as exc:
             self.error=str(exc)
             log.warning("统计写入失败 %s",exc)
 
-    def summary(self,scope):
+    def query(self,scope):
         self.flush()
         if self.error:
             raise RuntimeError(self.error)
@@ -93,6 +104,16 @@ class History:
                     "近七天":("WHERE day BETWEEN ? AND ?",((today-timedelta(days=6)).isoformat(),today.isoformat())),
                     "累计":("",())}[scope]
         sql=", ".join(f"COALESCE(SUM({k}),0) AS {k}" for k in FIELDS)
-        total=dict(self.db.execute(f"SELECT {sql} FROM runs {where}",args).fetchone())
-        days=self.db.execute(f"SELECT day,{sql} FROM runs {where} GROUP BY day ORDER BY day DESC LIMIT 7",args)
+        source=f"runs LEFT JOIN details USING(id,day) {where}"
+        return sql,source,args
+
+    def summary(self,scope):
+        sql,source,args=self.query(scope)
+        total=dict(self.db.execute(f"SELECT {sql} FROM {source}",args).fetchone())
+        days=self.db.execute(f"SELECT day,{sql} FROM {source} GROUP BY day ORDER BY day DESC LIMIT 7",args)
         return total,list(days)
+
+    def profiles(self,scope):
+        sql,source,args=self.query(scope)
+        return list(self.db.execute(f"SELECT COALESCE(profile,'旧版记录') AS name,{sql} "
+                                    f"FROM {source} GROUP BY profile ORDER BY elapsed DESC",args))

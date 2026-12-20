@@ -18,6 +18,7 @@ class Tray:
         self.root=root
         self.request_restore=False
         self.visible=False
+        self.temporary=False
         self.hotkey=None
         self.registered=set()
         self.enabled=False
@@ -33,7 +34,7 @@ class Tray:
         if msg==c.WM_HOTKEY and w in self.registered:
             self.hotkey=w
             return 0
-        if msg==self.callback and l in (c.WM_LBUTTONUP,c.WM_RBUTTONUP):
+        if msg==self.callback and l in (c.WM_LBUTTONUP,c.WM_RBUTTONUP,c.WM_USER+5):
             self.request_restore=True
             return 0
         if msg==self.restarted and self.visible:
@@ -58,14 +59,32 @@ class Tray:
         return []
 
     def add(self):
+        if self.temporary:
+            self.temporary=False
+            self.visible=True
+            return
         parent=gui.GetParent(self.root.winfo_id())
         icon=gui.SendMessage(parent,c.WM_GETICON,c.ICON_SMALL,0) or gui.LoadIcon(0,c.IDI_APPLICATION)
         flags=gui.NIF_ICON|gui.NIF_MESSAGE|gui.NIF_TIP
         gui.Shell_NotifyIcon(gui.NIM_ADD,(self.hwnd,1,flags,self.callback,icon,"TBH 挂机助手 · 点击恢复 · F8 停止"))
         self.visible=True
 
+    def notify(self,text):
+        if not self.visible and not self.temporary:
+            self.add()
+            self.visible=False
+            self.temporary=True
+            self.root.after(20000,self.expire)
+        gui.Shell_NotifyIcon(gui.NIM_MODIFY,(self.hwnd,1,gui.NIF_INFO,self.callback,
+                            0,"",text[:180],10000,"TBH 挂机助手",gui.NIIF_WARNING))
+
+    def expire(self):
+        if self.temporary:
+            self.remove()
+
     def remove(self):
-        if self.visible:
+        if self.visible or self.temporary:
+            self.temporary=False
             self.visible=False
             try:
                 gui.Shell_NotifyIcon(gui.NIM_DELETE,(self.hwnd,1))
