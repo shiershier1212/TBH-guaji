@@ -5,8 +5,17 @@ from pathlib import Path
 import cv2 as cv
 import numpy as np
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 IMAGES = ROOT / "images"
+
+# Settings key, label and icon center in the game's automatic-fill menu.
+FILL_TYPES = (
+    ("gear", "装备", 113, 103),
+    ("materials", "材料", 113, 155),
+    ("jewels", "饰品", 113, 207),
+    ("reliquaries", "圣物匣", 99, 259),
+    ("relics", "圣物", 113, 311),
+)
 
 
 def read(path):
@@ -40,6 +49,27 @@ def best(a, t):
     return score, pos
 
 
+@lru_cache(None)
+def fill_icons():
+    menu = template("魔方-自动填充类型")
+    icons = {name: menu[y-18:y+18, x-18:x+18] for _, name, x, y in FILL_TYPES}
+    # Prefer actual closed-button samples when available.
+    icons["装备"] = template("21-49-50")[561:605,91:132]
+    icons["饰品"] = template("魔方-饰品空槽")[564:605,91:131]
+    return icons
+
+
+def fill_type(icon):
+    scores = sorted(((best(icon, t)[0], name) for name,t in fill_icons().items()), reverse=True)
+    score, name = scores[0]
+    if score >= .84 and score - scores[1][0] >= .10:
+        return name, score
+
+
+BAG_ONLY = "仅背包"
+BAG_STORE = "背包 + 仓库"
+
+
 def source(a):
     scores = []
     for name in ("魔方-仅背包", "魔方-背包加仓库"):
@@ -47,9 +77,24 @@ def source(a):
         # Compare the entire button at the same location, never just the bag.
         resized = cv.resize(a, t.shape[::-1])
         scores.append(best(resized, t)[0])
-    if max(scores) < .83 or abs(scores[0] - scores[1]) < .18:
-        return "来源未知"
-    return "仅背包" if scores[0] > scores[1] else "背包 + 仓库"
+    if max(scores) >= .83 and abs(scores[0] - scores[1]) >= .18:
+        return BAG_ONLY if scores[0] > scores[1] else BAG_STORE
+    # Crops without the outer frame: require a centered layout. The bag
+    # on the right of a combined button must not qualify as a lone bag.
+    h,w = a.shape
+    if 108 <= w <= 132 and 43 <= h <= 66:
+        matches = []
+        for label,pattern in [(BAG_ONLY,template("魔方-仅背包")[11:51,41:87]),
+                              (BAG_STORE,template("魔方-背包加仓库")[10:50,13:115])]:
+            score,(x,y) = best(a,pattern)
+            if (score >= .91 and abs(x+pattern.shape[1]/2-w/2) <= 5
+                    and abs(y+pattern.shape[0]/2-h/2) <= 5):
+                if label==BAG_ONLY and max(a[8:-8,9:26].std(),a[8:-8,-26:-9].std())>18:
+                    continue
+                matches.append(label)
+        if len(matches)==1:
+            return matches[0]
+    return "来源未知"
 
 
 SCALE_STEPS = (60, 75, 80, 90, 100, 110, 125, 150)
@@ -104,7 +149,7 @@ def analyze(img, scale=1.0, *, fast=False):
         box = tuple(round(n * scale) for n in (x, y, w, h))
         results.append(Finding(kind, label, box, score, value))
 
-    if 1.9 < W/H < 2.3 and 50 <= H <= 70:
+    if 1.9 < W/H < 2.6 and 43 <= H <= 70:
         s = source(g)
         if s != "来源未知":
             add("source", s, 0, 0, W, H, 0, s)
@@ -171,11 +216,10 @@ def analyze(img, scale=1.0, *, fast=False):
         s = source(g[sy:sy+61, sx:sx+127])
         add("source", s, sx, sy, 127, 61, 0, s)
         icon = g[oy+538:oy+624, ox+70:ox+150]
-        for typ, t in [("装备",template("21-49-50")[561:605,91:132]),
-                       ("饰品",template("魔方-饰品空槽")[564:605,91:131])]:
-            conf, _ = best(icon, t)
-            if conf >= .84:
-                add("type", typ, ox+70, oy+538, 80, 86, conf, typ)
+        match = fill_type(icon)
+        if match:
+            typ, conf = match
+            add("type", typ, ox+70, oy+538, 80, 86, conf, typ)
         slots = []
         for row in range(3):
             for col in range(3):
@@ -259,9 +303,12 @@ def analyze(img, scale=1.0, *, fast=False):
     return results
 
 
-def advice(items):
-    if any(i.kind=="source" and i.value!="仅背包" for i in items):
-        return "停止合成 · 请核对物品来源"
+def advice(items,expected=BAG_ONLY):
+    actual = next((i.value for i in items if i.kind=="source"),None)
+    if actual is not None and actual not in (BAG_ONLY,BAG_STORE):
+        return "停止合成 · 未识别魔方来源按钮"
+    if actual and actual!=expected:
+        return f"当前为{actual}，任务目标为{expected}，空槽时切换"
     if (any(i.kind=="toggle" and i.value for i in items)
             and not any(i.kind in ("panel","entry","cube","storage","source") for i in items)):
         return "未检测到面板 · 若菜单已收起，请点击战斗区右下角的菜单开关展开"

@@ -4,8 +4,8 @@ import time
 import win32con as c
 import win32gui as g
 import win32api as api
-import app
-import controls
+from tbh import app
+from tbh import controls
 
 def run(warehouse=False):
     ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))

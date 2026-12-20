@@ -6,13 +6,13 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock,patch
 from urllib.error import HTTPError
-import app
-from automation import Settings,Engine
-from history import History
-from market import Market,parse,link
-from scheduler import wake_reason
-from test_automation import snap,with_items
-from vision import Finding
+from tbh import app
+from tbh.automation import Settings,Engine
+from tbh.history import History
+from tbh.market import Market,parse,link
+from tbh.scheduler import wake_reason
+from tests.test_automation import snap,with_items
+from tbh.vision import Finding
 
 
 class NewFeatures(TestCase):
@@ -45,7 +45,7 @@ class NewFeatures(TestCase):
         task=Mock()
         task.result.return_value=(app.SimpleNamespace(info=dict(raw=v.g,probe=True,window=(22,0,0,1,1),
                                   mode="test",stamp="now")),v.items)
-        with patch("app.controls.click") as click,patch("app.time.monotonic",return_value=8),patch("app.win32gui.GetForegroundWindow") as front:
+        with patch("tbh.app.controls.click") as click,patch("tbh.app.time.monotonic",return_value=8),patch("tbh.app.win32gui.GetForegroundWindow") as front:
             front.return_value=20
             app.Monitor.poll(monitor,1,task)
             self.assertEqual(engine.wake_at,600)
@@ -64,7 +64,7 @@ class NewFeatures(TestCase):
             self.assertEqual(app.preferences(),(cfg,"80%"))
 
     def test_estimate_after_count_change(self):
-        e=Engine(Settings(all_at_once=True))
+        e=Engine(Settings())
         v=self.chest(8,"橙")
         e.sent(e.step(v),v)
         self.assertEqual(e.estimated,0)
@@ -72,7 +72,7 @@ class NewFeatures(TestCase):
         self.assertEqual((e.opened,e.estimated,e.orange_opens),(1,6,1))
 
     def test_stats_midnight_and_reopen(self):
-        with TemporaryDirectory() as folder,patch("history.datetime",wraps=datetime) as clock,patch("history.time.monotonic") as mono:
+        with TemporaryDirectory() as folder,patch("tbh.history.datetime",wraps=datetime) as clock,patch("tbh.history.time.monotonic") as mono:
             clock.now.return_value=datetime(2026,1,1,23,59,50)
             mono.return_value=0
             db=History(Path(folder))
@@ -104,7 +104,7 @@ class NewFeatures(TestCase):
         data={"success":True,"results":[{"asset_description":{"appid":3678970},
               "hash_name":"Test/1","name":"测试","sell_price_text":"$1.00","sell_listings":4}]}
         market=Market()
-        with patch("market.urlopen",return_value=BytesIO(json.dumps(data).encode())) as request:
+        with patch("tbh.market.urlopen",return_value=BytesIO(json.dumps(data).encode())) as request:
             rows,_=market.search("a&b")
             self.assertIn("query=a%26b",request.call_args.args[0].full_url)
             self.assertEqual(rows,[("测试","$1.00","4",link(item="Test/1"))])
@@ -114,12 +114,12 @@ class NewFeatures(TestCase):
         data["results"][0]["asset_description"]["appid"]=123
         with self.assertRaises(ValueError):
             parse(data)
-        with patch("market.time.monotonic",return_value=market.next_request+600),patch("market.urlopen",side_effect=TimeoutError):
+        with patch("tbh.market.time.monotonic",return_value=market.next_request+600),patch("tbh.market.urlopen",side_effect=TimeoutError):
             self.assertIn("旧缓存",market.search("a&b")[1])
 
     def test_rate_limit(self):
         client=Market()
-        with patch("market.urlopen",side_effect=HTTPError("",429,"",{},None)) as call:
+        with patch("tbh.market.urlopen",side_effect=HTTPError("",429,"",{},None)) as call:
             with self.assertRaisesRegex(RuntimeError,"受限"):
                 client.search("")
             with self.assertRaises(ValueError):

@@ -3,7 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 import sqlite3
 import webbrowser
 import customtkinter as ui
-from market import Market,link
+from .market import Market,link
 
 BG="#101115"
 PANEL="#1b1d23"

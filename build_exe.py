@@ -13,7 +13,7 @@ if __name__ == "__main__":
     ImageOps.pad(logo, (256, 256), method=Image.Resampling.NEAREST).save("build/tbh.ico")
     run([
         "--onefile", "--windowed", "--noconfirm", "--name", "TBH挂机助手",
-        "--specpath", "build", "--distpath", ".", "--icon", str(Path("build/tbh.ico").resolve()),
+        "--specpath", "build", "--distpath", "dist", "--icon", str(Path("build/tbh.ico").resolve()),
         "--collect-data", "customtkinter", "--add-data", f"{Path('images').resolve()}:images",
         "app.py",
     ])

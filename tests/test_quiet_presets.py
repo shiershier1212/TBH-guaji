@@ -4,11 +4,11 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock,patch
 
-import app
-import controls
-from automation import Settings,Action
-from presets import Presets,CUSTOM
-from test_automation import snap
+from tbh import app
+from tbh import controls
+from tbh.automation import Settings,Action
+from tbh.presets import Presets,CUSTOM
+from tests.test_automation import snap
 
 
 class QuietTests(TestCase):
@@ -91,7 +91,7 @@ class QuietTests(TestCase):
             app.Monitor.activate(Mock(),app.Session(Settings(quiet=True)))
             focus.assert_not_called()
         self.assertIsNone(app.Session(Settings(quiet=True),manual=True).quiet)
-        self.assertIsNone(app.shortcut_session(3,True).quiet)
+        self.assertIsNone(app.shortcut_session(3).quiet)
 
 
 class PresetTests(TestCase):
@@ -116,10 +116,10 @@ class PresetTests(TestCase):
         with self.assertRaises(ValueError):
             self.p.import_file(file)
         self.assertEqual(self.p.saved["我的方案"],self.cfg)
-        self.assertNotIn("scale",file.read_text())
+        self.assertNotIn("scale",file.read_text(encoding="utf8"))
 
     def test_invalid_profiles(self):
-        for contents in ({"quiet":"on"},{"boss":1},{"command":"test"}):
+        for contents in ({"quiet":"on"},{"boss":1},{"use_warehouse":1},{"command":"test"}):
             options={**app.asdict(self.cfg),**contents}
             file=self.folder/"bad.json"
             file.write_text(json.dumps(dict(name="x",options=options)))
@@ -138,3 +138,27 @@ class PresetTests(TestCase):
             options.pop("quiet")
             (self.folder/"settings.json").write_text(json.dumps(dict(scale="125%",options=options)))
             self.assertEqual(app.preferences(),(Settings(**options),"125%"))
+
+    def test_old_left_click_setting_is_ignored(self):
+        options=app.asdict(self.cfg)
+        options.pop("interval")
+        for key in ("materials","reliquaries","relics","plague","use_warehouse"):
+            options.pop(key)
+        options["all_at_once"]=False
+        self.p.path.write_text(json.dumps({"legacy":options}),encoding="utf8")
+        self.assertEqual(Presets(self.folder,Settings()).saved["legacy"],self.cfg)
+        with patch.object(app,"DATA_DIR",self.folder):
+            (self.folder/"settings.json").write_text(json.dumps(dict(scale="80%",options=options)),encoding="utf8")
+            self.assertEqual(app.preferences(),(self.cfg,"80%"))
+
+    def test_interval_validation_and_round_trip(self):
+        for bad in (0,1441,True,"20",2.5):
+            with self.assertRaises(ValueError):
+                app.parse_options({**app.asdict(self.cfg),"interval":bad})
+        cfg=Settings(interval=37,smart=True,materials=True,reliquaries=True,relics=True,plague=True,use_warehouse=True)
+        self.p.add("custom",cfg)
+        self.assertEqual(Presets(self.folder,Settings()).saved["custom"],cfg)
+        engine=app.Engine(cfg)
+        engine.rest(123)
+        self.assertEqual(engine.wake_at,123+37*60)
+        self.assertIn("37 分钟",engine.message)

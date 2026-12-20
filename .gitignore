@@ -2,6 +2,7 @@ __pycache__/
 *.py[cod]
 /build/
 /dist/
+/logs/
 *.exe
 *.log
 *.log.*

@@ -6,7 +6,7 @@ def wake_reason(view, settings, key_probe=True, blocked=()):
     """Rest probes only request a fresh round. No click is authorized here."""
     if not view.value("toggle") or view.find("animation"):
         return ""
-    if view.find("full") and (settings.gear or settings.jewels or settings.store):
+    if view.find("full") and (settings.store or settings.fill_types):
         return "背包已满"
     for item in view.items:
         if item.kind!="chest" or item.score<.87 or not item.value or item.label[:1] in blocked:
@@ -54,11 +54,15 @@ def delay_ms(engine):
     if engine.reopening:
         return 200
     if engine.pending:
+        if engine.pending.key in ("plague_tab","farm","chapter"):
+            return 450
         if engine.pending.key=="store":
             return 350
         return 220 if engine.pending.key in ("merge", "scroll", "boss") else 125
     if engine.message.startswith("已检查"):
         return 10
+    if engine.plague_phase in ("entering","active") and engine.state=="observe":
+        return 1000
     if engine.boss_active:
         return 330
     if engine.key_checks or engine.state != "observe":

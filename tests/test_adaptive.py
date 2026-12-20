@@ -3,10 +3,10 @@ from unittest.mock import patch
 from types import SimpleNamespace
 import cv2 as cv
 import numpy as np
-import app
-from automation import Engine, Settings, View
-from vision import Finding, SCALE_STEPS, detect_scale, read, IMAGES, analyze
-from test_automation import snap, with_items
+from tbh import app
+from tbh.automation import Engine, Settings, View
+from tbh.vision import Finding, SCALE_STEPS, detect_scale, read, IMAGES, analyze
+from tests.test_automation import snap, with_items
 
 
 class AdaptiveTests(unittest.TestCase):
@@ -28,7 +28,7 @@ class AdaptiveTests(unittest.TestCase):
         self.assertIsNone(detect_scale(np.zeros_like(raw)))
 
     def test_chest_timeout_and_cooldown(self):
-        e=Engine(Settings(all_at_once=True))
+        e=Engine(Settings())
         view=with_items(self.stash,self.blue,self.white)
         a=e.step(view,0)
         e.sent(a,view)
@@ -71,12 +71,12 @@ class AdaptiveTests(unittest.TestCase):
 
     def test_shortcuts(self):
         for key,expected in enumerate([[],[],["装备"],["饰品"]],1):
-            e=app.shortcut_session(key,True).engine
+            e=app.shortcut_session(key).engine
             self.assertEqual(e.types,expected)
             self.assertEqual(e.settings.store,key==2)
             self.assertFalse(e.settings.boss)
             self.assertEqual(e.manual,key!=1)
-        e=app.shortcut_session(1,True).engine
+        e=app.shortcut_session(1).engine
         v=with_items(self.stash,self.blue)
         a=e.step(v)
         self.assertTrue(a.right)
@@ -86,7 +86,7 @@ class AdaptiveTests(unittest.TestCase):
         self.assertEqual(e.deposits,0)
 
     def test_scroll_must_move(self):
-        from test_boss import replay
+        from tests.test_boss import replay
         v=with_items(replay("第三章下半段"),self.marker)
         e=Engine(Settings(boss=True))
         e.sent(e.step(v),v)
@@ -95,9 +95,9 @@ class AdaptiveTests(unittest.TestCase):
         self.assertEqual(e.state,"rest")
         self.assertIn("未确认地图移动",e.message)
 
-    @patch("app.controls.click")
-    @patch("app.controls.ensure_front")
-    @patch("app.win32gui.GetForegroundWindow",return_value=1)
+    @patch("tbh.app.controls.click")
+    @patch("tbh.app.controls.ensure_front")
+    @patch("tbh.app.win32gui.GetForegroundWindow",return_value=1)
     def test_resize_cancels_plan(self,front,ensure,click):
         s=app.Session(Settings())
         pic=SimpleNamespace(info=dict(raw=self.stash.g,window=(1,0,0,900,900)))

@@ -1,9 +1,9 @@
 import unittest
 from unittest.mock import patch
 from dataclasses import replace
-from automation import View, Engine, Settings
-from vision import IMAGES, read, analyze, Finding
-import app
+from tbh.automation import View, Engine, Settings
+from tbh.vision import IMAGES, read, analyze, Finding
+from tbh import app
 
 
 def snap(name):
@@ -36,17 +36,16 @@ class Flow(unittest.TestCase):
         return a
 
     def test_open_and_verify(self):
-        for right in (False,True):
-            e=Engine(Settings(store=False,all_at_once=right))
-            self.assertEqual(self.send(e,self.box,"open").right,right)
-            for _ in range(2):
-                self.assertIsNone(e.step(with_items(self.base,self.toggle)))
-            self.assertEqual(e.opened,1)
+        e=Engine(Settings(store=False))
+        self.assertTrue(self.send(e,self.box,"open").right)
+        for _ in range(2):
+            self.assertIsNone(e.step(with_items(self.base,self.toggle)))
+        self.assertEqual(e.opened,1)
 
     def test_button_opens_cleans_rechecks_then_stops(self):
         from unittest.mock import Mock
-        cfg=Settings(gear=True,all_at_once=True,boss=True,smart=True,quiet=True)
-        monitor=Mock(flags=[Mock(get=Mock(return_value=v)) for v in app.asdict(cfg).values()])
+        cfg=Settings(gear=True,boss=True,smart=True,quiet=True)
+        monitor=Mock(flags={k:Mock(get=Mock(return_value=v)) for k,v in app.asdict(cfg).items()})
         app.Monitor.arm(monitor,True)
         session=monitor.activate.call_args.args[0]
         self.assertIsNone(session.quiet)
@@ -68,6 +67,21 @@ class Flow(unittest.TestCase):
         self.assertTrue(e.halted)
         self.assertEqual((e.opened,e.deposits,e.rounds,e.wake_at),(2,1,1,0))
 
+    def test_once_ignores_boss_priority(self):
+        e=Engine(Settings(boss=True),once=True)
+        view=with_items(self.base,self.toggle,
+            Finding("chest","蓝色宝箱",(10,10,60,60),1,6),
+            Finding("chest","橙色宝箱",(90,10,60,60),1,1))
+        self.assertEqual(self.send(e,view,"open").data,("蓝",6))
+
+    def test_still_full_retries_once_with_right_click(self):
+        e=Engine(Settings(),once=True)
+        e.resume_boxes=True
+        full=with_items(self.stash,self.full,self.toggle)
+        self.assertTrue(self.send(e,full,"open").right)
+        self.assertIsNone(e.step(full))
+        self.assertTrue(e.halted)
+
     def test_once_full_then_retry(self):
         e=Engine(Settings(),once=True)
         stash=with_items(self.stash,self.toggle)
@@ -76,7 +90,7 @@ class Flow(unittest.TestCase):
         self.send(e,stash,"store")
         e.step(stash)
         e.step(stash)
-        self.assertFalse(self.send(e,self.box,"open").right)
+        self.assertTrue(self.send(e,self.box,"open").right)
         e.saw_open=True
         e.step(stash)
         e.step(stash)
@@ -85,16 +99,16 @@ class Flow(unittest.TestCase):
 
     def test_only_boxes_button_and_single_store_shortcut(self):
         from unittest.mock import Mock
-        monitor=Mock(flags=[Mock(get=Mock(return_value=False)) for _ in app.asdict(Settings())])
+        monitor=Mock(flags={k:Mock(get=Mock(return_value=v)) for k,v in app.asdict(Settings(store=False)).items()})
         app.Monitor.arm(monitor,True)
         e=monitor.activate.call_args.args[0].engine
         self.assertTrue(e.boxes_only)
         self.send(e,self.box,"open")
         stash=with_items(self.stash,self.toggle,*self.box.items)
-        self.send(app.shortcut_session(2,True).engine,stash,"store")
+        self.send(app.shortcut_session(2).engine,stash,"store")
 
     def test_ordinary_deposit_and_small_tail(self):
-        e=Engine(Settings(store=True,gear=True,all_at_once=True))
+        e=Engine(Settings(store=True,gear=True))
         stash=with_items(self.stash,self.toggle)
         empty=with_items(self.base,self.toggle)
         self.send(e,stash,"store")
@@ -123,7 +137,7 @@ class Flow(unittest.TestCase):
         self.send(e,self.result,"back")
 
     def test_extra_pass_budget(self):
-        from scheduler import Round
+        from tbh.scheduler import Round
         batch=Round()
         batch.finish_cleanup(False)
         batch.collect(8,False)
@@ -158,7 +172,7 @@ class Flow(unittest.TestCase):
         self.assertFalse(e.halted)
 
     def test_boxes_then_cleanup_then_rest(self):
-        e=Engine(Settings(gear=True,all_at_once=True))
+        e=Engine(Settings(gear=True))
         empty=with_items(self.base,self.toggle)
         for _ in range(2):
             self.assertTrue(self.send(e,self.box,"open").right)
@@ -227,7 +241,7 @@ class Flow(unittest.TestCase):
         e.step(self.base)
         self.send(e,self.base,"menu")
         import numpy as np
-        from vision import template
+        from tbh.vision import template
         gray=np.pad(self.partial.g,((0,120),(0,0)))
         gray[544:887,70:351]=template("魔方-自动填充类型")
         menu=View(gray,self.partial.items)
@@ -235,6 +249,75 @@ class Flow(unittest.TestCase):
         self.assertEqual(self.send(e,menu,"select").data,"饰品")
         e.step(self.amulet)
         self.assertEqual(self.send(e,self.amulet,"fill").data,"饰品")
+
+    def test_all_fill_types_in_game_order(self):
+        import numpy as np
+        from tbh.vision import template
+        e=Engine(Settings(store=False,gear=True,materials=True,jewels=True,
+                          reliquaries=True,relics=True),manual=True)
+        self.assertEqual(e.types,["装备","材料","饰品","圣物匣","圣物"])
+        gray=np.pad(self.base.g,((0,80),(0,0)))
+        gray[544:887,70:351]=template("魔方-自动填充类型")
+        menu=View(gray,self.base.items)
+        current=self.base
+        for i,name in enumerate(e.types):
+            if i:
+                self.send(e,current,"menu")
+                e.step(menu)
+                action=self.send(e,menu,"select")
+                self.assertEqual(action.data,name)
+                self.assertEqual(action.point[1],647+52*i)
+                current=View(self.base.g,[replace(item,value=name) if item.kind=="type" else item
+                                          for item in self.base.items])
+                e.step(current)
+            self.assertEqual(self.send(e,current,"fill").data,name)
+            for _ in range(4):
+                e.step(current)
+        self.assertTrue(e.halted)
+
+    def test_menu_requires_each_target_row(self):
+        import numpy as np
+        from tbh.vision import template
+        gray=np.pad(self.base.g,((0,80),(0,0)))
+        gray[544:887,70:351]=template("魔方-自动填充类型")
+        menu=View(gray,self.base.items)
+        self.assertIsNotNone(menu.option("圣物"))
+        self.assertIsNotNone(menu.option("圣物匣"))
+        gray[835:876]=gray[783:824].copy()
+        self.assertIsNone(menu.option("圣物"))
+        self.assertIsNone(View(gray[:818],self.base.items).option("圣物"))
+        self.assertIsNone(menu.option("未知"))
+        gray[629:665,165:201]=0
+        self.assertIsNone(menu.option("装备"))
+
+    def test_new_types_preserve_provenance_and_repeat(self):
+        from unittest.mock import Mock
+        from tbh.scheduler import wake_reason
+        for key,name in [("materials","材料"),("reliquaries","圣物匣"),("relics","圣物")]:
+            cfg=Settings(store=False,**{key:True})
+            self.assertTrue(wake_reason(with_items(self.base,self.full,self.toggle),cfg))
+            monitor=Mock(flags={k:Mock(get=Mock(return_value=v)) for k,v in app.asdict(cfg).items()})
+            app.Monitor.arm(monitor,True)
+            e=monitor.activate.call_args.args[0].engine
+            self.assertFalse(e.boxes_only)
+            self.assertEqual(e.types,[name])
+            def typed(v):
+                return View(v.g,[replace(i,value=name) if i.kind=="type" else i for i in v.items])
+            empty=typed(self.base)
+            filled=typed(self.filled)
+            result=typed(self.result)
+            self.send(e,with_items(empty,self.toggle),"fill")
+            e.step(filled)
+            self.assertEqual(self.send(e,filled,"merge").data,name)
+            e.step(result)
+            self.send(e,result,"back")
+            e.step(empty)
+            self.send(e,empty,"fill")
+            mixed=View(filled.g,[replace(i,value="背包 + 仓库") if i.kind=="source" else i
+                                 for i in filled.items])
+            self.assertIsNone(e.step(mixed))
+            self.assertTrue(e.halted)
+            self.assertEqual(e.returned,1)
 
     def test_unknown_grid_recovers_without_click(self):
         e=Engine(Settings(store=False,gear=True),True)
@@ -260,8 +343,43 @@ class Flow(unittest.TestCase):
         e=Engine(Settings(store=False,gear=True))
         e.state="clean"
         changed=View(self.filled.g,[replace(i,value="背包 + 仓库") if i.kind=="source" else i for i in self.filled.items])
-        self.assertIsNone(e.step(changed))
+        self.send(e,changed,"back")
+        self.assertIsNone(e.step(self.base))
+        self.send(e,self.base,"fill")
+
+    def test_existing_materials_clear_before_source_and_type(self):
+        e=Engine(Settings(store=False,gear=True,materials=True),manual=True)
+        def material(v,source):
+            return View(v.g,[replace(i,value="材料") if i.kind=="type" else
+                             replace(i,value=source) if i.kind=="source" else i for i in v.items])
+        full=material(self.filled,"背包 + 仓库")
+        empty=material(self.base,"背包 + 仓库")
+        self.send(e,full,"back")
+        self.assertIsNone(e.step(full))
+        self.assertIsNone(e.step(empty))
+        self.assertEqual((e.fused,e.returned),(0,0))
+        self.send(e,empty,"source")
+        bag=material(self.base,"仅背包")
+        self.assertIsNone(e.step(bag))
+        self.assertEqual(self.send(e,bag,"menu").data,"装备")
+
+    def test_unknown_source_allows_return_only(self):
+        e=Engine(Settings(store=False,gear=True),manual=True)
+        def unknown(v):
+            return View(v.g,[replace(i,value="来源未知") if i.kind=="source" else i
+                             for i in v.items])
+        self.send(e,unknown(self.partial),"back")
+        self.assertIsNone(e.step(unknown(self.base)))
+        self.assertIsNone(e.step(unknown(self.base)))
         self.assertTrue(e.halted)
+        self.assertEqual(e.fused,0)
+
+    def test_no_arrow_never_merges_existing_grid(self):
+        e=Engine(Settings(store=False,gear=True),manual=True)
+        with patch.object(self.filled,"back",return_value=None):
+            self.assertIsNone(e.step(self.filled))
+        self.assertTrue(e.halted)
+        self.assertIn("左箭头",e.message)
 
     def test_timeout(self):
         e=Engine(Settings(store=False))
@@ -283,7 +401,7 @@ class Flow(unittest.TestCase):
         self.send(e,self.box,"open")
         e.saw_open=True
         e.step(self.box)
-        self.assertEqual(e.opened,1)
+        self.assertEqual(e.opened,0)
 
     def test_continuous_merge_until_short(self):
         e=Engine(Settings(store=False,gear=True))
@@ -319,16 +437,54 @@ class Flow(unittest.TestCase):
         e.step(self.base)
         self.send(e,self.base,"fill")
 
+    def test_warehouse_opt_in_switch_and_merge(self):
+        def mixed(v):
+            return View(v.g,[replace(i,value="背包 + 仓库") if i.kind=="source" else i for i in v.items])
+        for key in (3,4):
+            self.assertEqual(app.shortcut_session(key).engine.settings.source,"仅背包")
+            self.assertEqual(app.shortcut_session(key,use_warehouse=True).engine.settings.source,"背包 + 仓库")
+        e=Engine(Settings(store=False,gear=True,use_warehouse=True),manual=True)
+        self.assertEqual(self.send(e,self.base,"source").data,"背包 + 仓库")
+        e.step(mixed(self.base))
+        self.send(e,mixed(self.base),"fill")
+        e.step(mixed(self.filled))
+        self.send(e,mixed(self.filled),"merge")
+        e.step(mixed(self.result))
+        self.send(e,mixed(self.result),"back")
+        e.step(mixed(self.base))
+        self.assertEqual(e.returned,1)
+        self.send(e,mixed(self.base),"fill")
+        self.assertIsNone(e.step(self.filled))
+        self.assertTrue(e.halted)
+
+    def test_source_requires_known_empty_grid_and_feedback(self):
+        cfg=Settings(store=False,gear=True,use_warehouse=True)
+        unknown=View(self.base.g,[replace(i,value="来源未知") if i.kind=="source" else i
+                                  for i in self.base.items])
+        e=Engine(cfg,manual=True)
+        self.assertIsNone(e.step(unknown))
+        self.assertTrue(e.halted)
+        for view in (self.filled,self.partial):
+            e=Engine(cfg,manual=True)
+            self.send(e,view,"back")
+            self.assertIsNone(e.step(self.base))
+            self.send(e,self.base,"source")
+        e=Engine(cfg,manual=True)
+        self.send(e,self.base,"source")
+        for _ in range(4):
+            self.assertIsNone(e.step(self.base))
+        self.assertTrue(e.halted)
+
     def test_input_interlocks(self):
-        import controls
+        from tbh import controls
         window=(11,10,10,900,900)
-        with patch("controls.gui.GetForegroundWindow",return_value=12):
+        with patch("tbh.controls.gui.GetForegroundWindow",return_value=12):
             with self.assertRaises(RuntimeError):
                 controls.ensure_front(window,lambda:window)
-        with patch("controls.gui.GetForegroundWindow",return_value=11),patch("controls.api.GetAsyncKeyState",return_value=0),patch("controls.gui.WindowFromPoint",return_value=12):
+        with patch("tbh.controls.gui.GetForegroundWindow",return_value=11),patch("tbh.controls.api.GetAsyncKeyState",return_value=0),patch("tbh.controls.gui.WindowFromPoint",return_value=12):
             with self.assertRaises(RuntimeError):
                 controls.ensure_front(window,lambda:window,(400,400))
-            with patch("controls.stop_key",return_value=True):
+            with patch("tbh.controls.stop_key",return_value=True):
                 with self.assertRaises(RuntimeError):
                     controls.ensure_front(window,lambda:window)
 
@@ -347,11 +503,11 @@ class Flow(unittest.TestCase):
         e.step(self.stash)
         self.send(e,self.stash,"store")
 
-    @patch("app.controls.ensure_front")
-    @patch("app.win32gui.GetForegroundWindow",return_value=1)
-    @patch("app.win32api.GetCursorPos",return_value=(100,100))
-    @patch("app.time.monotonic",return_value=10.)
-    @patch("app.controls.click",return_value=(200,200))
+    @patch("tbh.app.controls.ensure_front")
+    @patch("tbh.app.win32gui.GetForegroundWindow",return_value=1)
+    @patch("tbh.app.win32api.GetCursorPos",return_value=(100,100))
+    @patch("tbh.app.time.monotonic",return_value=10.)
+    @patch("tbh.app.controls.click",return_value=(200,200))
     def test_pointer_pause(self,click,clock,cursor,front,ensure):
         s=app.Session(Settings(store=False))
         args=(app.SimpleNamespace(info=dict(window=(1,0,0,900,900),raw=self.box.g)),self.box.items,1)
@@ -389,7 +545,7 @@ class Flow(unittest.TestCase):
             p=Image.new("RGB",(1,1))
             p.info.update(window=(1,0,0,900,900),raw=cv.cvtColor(v.g,cv.COLOR_GRAY2BGR))
             return p
-        with patch("app.win32gui.GetForegroundWindow",return_value=1),patch("app.win32api.GetCursorPos",return_value=(0,0)),patch("app.controls.ensure_front"),patch("app.controls.click") as mouse:
+        with patch("tbh.app.win32gui.GetForegroundWindow",return_value=1),patch("tbh.app.win32api.GetCursorPos",return_value=(0,0)),patch("tbh.app.controls.ensure_front"),patch("tbh.app.controls.click") as mouse:
             mouse.return_value=(0,0)
             s=app.Session(Settings(store=False))
             plan=s.process(pic(self.box),self.box.items,1)
@@ -400,7 +556,7 @@ class Flow(unittest.TestCase):
             plan=s.process(pic(self.box),self.box.items,1)
             s.commit(pic(self.box),self.box.items,1,plan)
             mouse.assert_called_once()
-            with patch("app.win32gui.GetForegroundWindow",return_value=2):
+            with patch("tbh.app.win32gui.GetForegroundWindow",return_value=2):
                 s.process(pic(self.box),self.box.items,1)
             self.assertFalse(s.engine.halted)
             self.assertTrue(s.waiting)

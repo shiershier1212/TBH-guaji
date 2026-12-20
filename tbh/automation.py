@@ -3,8 +3,9 @@ from dataclasses import dataclass
 import cv2 as cv
 import numpy as np
 import time
-from vision import template, best, material_changed
-from scheduler import Round
+from .vision import template, best, material_changed, FILL_TYPES, BAG_ONLY, BAG_STORE
+from .scheduler import Round
+from .plague import read_map, chapter, farm_target
 
 
 @dataclass(frozen=True)
@@ -12,10 +13,23 @@ class Settings:
     store: bool = True
     gear: bool = False
     jewels: bool = False
-    all_at_once: bool = False
     boss: bool = False
     smart: bool = False
     quiet: bool = False
+    interval: int = 10
+    materials: bool = False
+    reliquaries: bool = False
+    relics: bool = False
+    plague: bool = False
+    use_warehouse: bool = False
+
+    @property
+    def source(self):
+        return BAG_STORE if self.use_warehouse else BAG_ONLY
+
+    @property
+    def fill_types(self):
+        return [name for key,name,_,_ in FILL_TYPES if getattr(self,key)]
 
 
 @dataclass(frozen=True)
@@ -30,6 +44,7 @@ class Action:
 class View:
     def __init__(self, frame, items, scale=1):
         self.items = items
+        self.raw = frame
         self.scale = scale
         self.g = frame if frame.ndim==2 else cv.cvtColor(frame, cv.COLOR_BGR2GRAY)
         if scale != 1:
@@ -82,14 +97,29 @@ class View:
                 return grid.copy()
 
     def option(self,desired):
-        # Locate both rows, not just an inferred offset under the dropdown.
+        # Use two stable labels as anchors, then verify the requested icon
+        # AND its full label. 圣物 and 圣物匣 must never match by prefix.
         menu=template("魔方-自动填充类型")
-        area=self.area(66,622,313,171)
+        area=self.area(66,622,313,273)
         s1,(x,y)=best(area,menu[88:119,127:190])
         s2,(u,v)=best(area,menu[192:223,127:190])
-        if min(s1,s2)<.77 or abs(x-u)>9 or abs(v-y-105)>8:
+        if min(s1,s2)<.77 or abs(x-u)>9 or abs(v-y-104)>8:
             return None
-        return self.cube_action("select","选择"+desired,66+x+30,622+(y if desired=="装备" else v)+15,desired)
+        for _,name,cx,cy in FILL_TYPES:
+            if name!=desired:
+                continue
+            left,top=x-127+cx-17,y+cy-103
+            if left<0 or top<0:
+                return None
+            target=menu[cy-15:cy+16,cx-17:201]
+            score,(tx,ty)=best(area,target)
+            if score<.78 or abs(tx-left)>6 or abs(ty-top)>6:
+                return None
+            icon=menu[cy-15:cy+16,cx-17:cx+17]
+            if best(area[ty:ty+31,tx:tx+34],icon)[0]<.75:
+                return None
+            return self.cube_action("select","选择"+name,66+tx+50,622+ty+15,name)
+        return None
 
     def region(self):
         a=self.area(197,271,232,232)
@@ -212,11 +242,10 @@ class Engine:
         self.grid_waits=0
         self.reopening=False
         self.reopen_waits=0
-        self.recovered=False
         self.manual=manual
         self.stored=False
         self.groups=0
-        self.types=[t for t,enabled in (("装备",settings.gear),("饰品",settings.jewels)) if enabled]
+        self.types=settings.fill_types
         self.blocked=False
         self.need_store=manual and settings.store
         self.index=0
@@ -236,6 +265,11 @@ class Engine:
         self.saw_open=False
         self.opened=self.deposits=self.fused=0
         self.estimated=self.orange_opens=self.returned=self.boss_entries=0
+        self.plague_phase="idle"
+        self.plague_start=self.plague_sent_at=0
+        self.plague_waits=self.empty_reads=0
+        self.plague_note=""
+        self.plague_cleared=False
         self.next_probe=0.
         self.key_probe=True
         self.store_before=None
@@ -272,6 +306,12 @@ class Engine:
         self.message=reason
 
     def sent(self,act,view):
+        if act.key=="plague_enter":
+            self.plague_phase="entering"
+            self.plague_start=read_map(view).width
+            self.plague_sent_at=self.clock
+            self.message="已点击瘟疫之地，等待战斗确认"
+            return
         if act.key=="reopen":
             self.reopening=True
             self.message="等待魔方重新打开"
@@ -286,7 +326,7 @@ class Engine:
         if act.key=="store":
             self.deposits+=1
             self.store_before=view.materials()
-        if act.key in ("fill","back"):
+        if act.key in ("fill","back","source"):
             self.mark=view.filter_mark()
         if act.key=="merge":
             self.loaded=view.region()
@@ -317,6 +357,21 @@ class Engine:
     def verified(self,v):
         a=self.pending
         key=a.key
+        if key=="plague_tab":
+            if read_map(v):
+                self.plague_phase="check"
+                return True
+            return False
+        if key=="chapter":
+            if not chapter(v):
+                return False
+            self.plague_phase="idle" if a.data=="idle" else "return"
+            self.plague_cleared=a.data=="cleared"
+            self.plague_waits=0
+            return True
+        if key=="farm":
+            stage=v.stage()
+            return bool(stage and stage[0]=="farm")
         if key=="scroll":
             stage=v.stage()
             return stage is not None and (stage[0]!="scroll" or stage[2]-self.previous_stage[2]>10)
@@ -340,7 +395,8 @@ class Engine:
             self.store_before=None
             return True
         if key=="source":
-            return v.value("source")=="仅背包"
+            return (v.fusion_mode() and v.value("cube")==0 and
+                    v.value("source")==self.settings.source and similar(self.mark,v.filter_mark()))
         if key=="menu":
             if v.origin and v.option(a.data):
                 self.dropdown=a.data
@@ -371,21 +427,29 @@ class Engine:
                 if not v.value("toggle"):
                     return False
             box=next((i for i in v.items if i.kind=="chest" and i.label.startswith(name)),None)
-            # A single-open animation can be the only evidence on a saturated
-            # counter. For open-all require actual progress or disappearance.
-            if box and (box.value is None or (box.value>=old and (a.right or not self.saw_open))):
+            # Animation alone does not confirm a right-click collected loot.
+            if box and (box.value is None or box.value>=old):
                 return False
             if not box and (not v.value("toggle") or (not self.saw_open and self.waits<1)):
                 return False
-            self.batch.collect(old if a.right else 1,self.boss_active or name=="橙")
+            self.batch.collect(old,self.boss_active or name=="橙")
             self.need_clean=self.batch.cleanup_due()
             self.opened+=1
             self.orange_opens+=int(name=="橙")
-            self.estimated+=max(0,old-(box.value if box else 0)) if a.right else 1
+            self.estimated+=max(0,old-(box.value if box else 0))
             self.resume_boxes=False
             self.last_box=name
             return True
-        if not (v.fusion_mode() and v.value("source")=="仅背包" and
+        # Clearing pre-existing items is not a merge or a product claim.
+        # Re-evaluate the current source and fill type only after all slots empty.
+        if key=="back" and self.state=="clean":
+            if not v.fusion_mode() or v.value("cube")!=0:
+                return False
+            if not similar(self.mark,v.filter_mark()):
+                return self.halt("退回物品后等级过滤发生变化，未填充")
+            self.mark=None
+            return True
+        if not (v.fusion_mode() and v.value("source")==self.settings.source and
                 v.value("type")==a.data and similar(self.mark,v.filter_mark())):
             return self.halt("合成条件发生变化，已停止")
         if key=="back":
@@ -425,10 +489,95 @@ class Engine:
     def rest(self,now,reason=""):
         self.rounds+=1
         self.state="rest"
-        self.wake_at=now+600
+        self.wake_at=now+self.settings.interval*60
         self.next_probe=now+5
         self.key_probe=not reason or "钥匙已耗尽" in reason
-        self.wait(f"第 {self.rounds} 回合结束 · {reason}10 分钟后继续")
+        self.wait(f"第 {self.rounds} 回合结束 · {reason}{self.settings.interval} 分钟后继续")
+
+    def check_plague(self,v,now):
+        # Once entry has been sent, a lower reading is progress, never an exit signal.
+        def click(key,label,point,data=None):
+            return Action(key,label,tuple(round(n*v.scale) for n in point),data=data)
+
+        if not v.find("panel","传送门"):
+            if v.origin and v.value("cube")!=0:
+                return self.halt("魔方非空，未切换瘟疫地图")
+            if v.find("entry","传送门入口"):
+                return self.enter(v,"传送门")
+            return self.wait_plague("等待传送门入口")
+        stage=v.stage()
+        if stage and stage[0]=="scroll":
+            if self.map_scrolls>=6:
+                return self.halt("未能定位 3-9")
+            return v.scroll_map(stage)
+        if stage and stage[0]=="boss":
+            if self.plague_phase=="idle" and self.settings.boss:
+                return self.check_boss(v,now)
+            return self.halt("当前仍在 3-10，未切换瘟疫之地")
+        if stage and stage[0]=="farm":
+            if self.plague_phase in ("return","active","entering"):
+                self.plague_phase="done"
+                self.map_scrolls=0
+                return self.wait("已确认返回 3-9"+(" · "+self.plague_note if self.plague_note else ""))
+            if self.plague_phase=="idle":
+                _,x,y=stage
+                ref=template("传送门-折磨-第3章")
+                if best(v.g[y+170:y+230,x+395:x+510],ref[179:222,403:500])[0]<.88:
+                    return self.rest(now,"未确认瘟疫标签 · ")
+                return click("plague_tab","查看瘟疫之地污染度",(x+451,y+202))
+        info=read_map(v)
+        if self.plague_phase=="return":
+            origin=chapter(v)
+            if origin:
+                target=farm_target(v,origin)
+                if target and self.plague_cleared:
+                    return click("farm","瘟疫结束，返回 3-9",target)
+            return self.wait_plague("等待确认 3-9 或可返回的关卡")
+        if not info:
+            return self.wait_plague("等待瘟疫地图或 3-9 可见")
+        if self.plague_phase=="idle" and not info.flag:
+            # Starting with this tab open does not establish the current stage.
+            return self.chapter_tab(v,info,"核对当前关卡","idle")
+        if self.plague_phase in ("entering","active") or info.flag:
+            if info.level=="empty":
+                self.empty_reads+=1
+                if self.empty_reads<2:
+                    return self.wait("复核污染度是否耗尽")
+                self.plague_note="污染度已耗尽"
+                return self.chapter_tab(v,info,"污染度耗尽，核对 3-9","cleared")
+            self.empty_reads=0
+            if info.level=="unknown":
+                return self.wait_plague("战斗中未确认污染度，不切换关卡")
+            if info.flag or info.width<self.plague_start:
+                self.plague_phase="active"
+            if self.plague_phase=="entering":
+                if now-self.plague_sent_at>=60:
+                    return self.halt("未确认进入瘟疫之地，不重复点击")
+                return self.wait("等待瘟疫战斗标记或污染度下降")
+            self.plague_waits=0
+            return self.wait("瘟疫之地战斗中 · 等待污染度耗尽")
+        if not info.intensity20:
+            self.plague_note="未确认瘟疫强度 20，本轮跳过"
+        elif info.level=="ready" and info.node:
+            return click("plague_enter","污染度 ≥450，进入折磨瘟疫之地",(info.x+316,info.y+536))
+        elif info.level in ("low","empty"):
+            self.plague_note="污染度不足 450"
+        else:
+            self.plague_note="未确认污染度或入口，本轮跳过"
+        return self.chapter_tab(v,info,self.plague_note,"skip")
+
+    def chapter_tab(self,v,info,label,reason):
+        x,y=info.x,info.y
+        ref=template("瘟疫之地-折磨-强度20")
+        if best(v.g[y+171:y+232,x+265:x+397],ref[179:221,274:390])[0]<.88:
+            return self.halt("第三章标签未确认，未点击")
+        return Action("chapter",label, (round((x+331)*v.scale),round((y+202)*v.scale)),data=reason)
+
+    def wait_plague(self,message):
+        self.plague_waits+=1
+        if self.plague_waits>=20:
+            return self.halt(message+" · 识别超时")
+        return self.wait(message)
 
     def check_boss(self,v,now):
         if not v.find("panel","传送门"):
@@ -523,13 +672,16 @@ class Engine:
                 self.waits+=1
                 if self.waits >= (10 if self.pending.key=="merge" else 4):
                     key=self.pending.key
+                    if key=="back" and self.state=="clean":
+                        return self.halt("未确认魔方已清空，请检查背包空间和九宫格")
                     if key=="open" and self.pending.data[0]!="满" and v.value("toggle"):
                         return self.skip(self.pending.data[0],self.pending.label+"结果未确认")
                     if key in ("仓库","tab","store"):
                         return self.skip("仓库",self.pending.label+"结果未确认")
                     if key=="魔方":
                         return self.skip("魔方","魔方未打开")
-                    if key in ("传送门","scroll") and not self.boss_active:
+                    if (key in ("传送门","scroll") and not self.boss_active
+                            and self.plague_phase in ("idle","done")):
                         self.pending=None
                         return self.rest(now,"未确认"+("地图移动" if key=="scroll" else "传送门打开")+" · ")
                     return self.halt("未确认操作结果 · "+self.pending.label+"，不会重复点击")
@@ -549,10 +701,13 @@ class Engine:
             self.skipped.clear()
             self.retry_at.clear()
             self.unclear=0
-            self.recovered=False
             self.key_checks=0
             self.map_scrolls=0
             self.entry_failed=False
+            self.plague_phase="idle"
+            self.plague_waits=self.empty_reads=0
+            self.plague_cleared=False
+            self.plague_note=""
             self.resume_boxes=False
         if self.settings.boss and not (self.manual or self.once):
             stage=v.stage()
@@ -577,7 +732,7 @@ class Engine:
                     return self.halt("背包已满，单独开箱结束")
                 if self.resume_boxes:
                     if v.value("toggle"):
-                        return v.action("open","整理后尝试单开",v.find("full"),data=("满",1))
+                        return v.action("open","整理后尝试右键全开",v.find("full"),right=True,data=("满",1))
                     return self.wait("等待战斗区可见")
                 self.blocked=True
                 self.need_store=self.settings.store
@@ -587,7 +742,7 @@ class Engine:
                 boxes=[i for i in v.items if i.kind=="chest" and i.label[0] not in self.skipped]
                 targets=[i for i in boxes if i.value and i.score>=.87]
                 if targets:
-                    b=max(targets,key=lambda i:(self.settings.boss and i.label.startswith("橙"),
+                    b=max(targets,key=lambda i:(self.settings.boss and not self.once and i.label.startswith("橙"),
                                                  i.value,i.label[0]!=self.last_box))
                     return self.open_box(b)
                 if not v.value("toggle"):
@@ -602,20 +757,22 @@ class Engine:
                 self.unclear=0
                 if self.boxes_only:
                     return self.halt("单独开箱结束"+(" · 部分宝箱跳过" if self.skipped else ""))
-                if self.boss_active:
+                if self.boss_active and self.plague_phase in ("idle","done"):
                     return self.check_boss(v,now)
                 self.need_store=(self.settings.store and "仓库" not in self.skipped and not self.batch.stored and
                                  bool(v.find("panel","仓库") or v.find("entry","仓库入口")
-                                      or (not v.find("panel") and not v.find("entry") and (self.once or not self.settings.boss))))
+                                      or (not v.find("panel") and not v.find("entry") and (self.once or not (self.settings.boss or self.settings.plague)))))
                 if self.need_store or (self.need_clean and self.types and "魔方" not in self.skipped):
                     self.state="clean"
                 elif self.once:
                     self.rounds+=1
                     return self.halt("本轮整理结束"+(" · 部分任务跳过" if self.skipped else ""))
+                elif self.settings.plague and self.plague_phase!="done":
+                    return self.check_plague(v,now)
                 elif self.settings.boss:
                     return self.check_boss(v,now)
                 else:
-                    return self.rest(now)
+                    return self.rest(now,self.plague_note+" · " if self.plague_note else "")
 
         if not v.find("panel") and not v.find("entry"):
             toggle=v.find("toggle")
@@ -644,10 +801,19 @@ class Engine:
         n=v.value("cube")
         if n is None:
             return self.halt("无法确认九宫格")
-        if v.value("source")!="仅背包":
-            if self.state=="clean" and n==0 and v.value("source")=="背包 + 仓库":
-                return v.action("source","切换为仅背包",v.find("source"))
-            return self.halt("来源未确认是仅背包")
+        if n and self.state=="clean":
+            if self.mark is not None and not similar(self.mark,v.filter_mark()):
+                return self.halt("等级过滤发生变化")
+            return (v.back(v.value("type"),f"退回魔方已有的 {n} 件物品") or
+                    self.halt("魔方内有物品，未识别到退回左箭头"))
+        actual=v.value("source")
+        expected=self.settings.source
+        if actual not in (BAG_ONLY,BAG_STORE):
+            return self.halt("未识别魔方来源按钮，未填充或合成")
+        if actual!=expected:
+            if self.state=="clean" and n==0 and self.mark is None:
+                return v.action("source","切换为"+expected,v.find("source"),data=expected)
+            return self.halt(f"当前来源为{actual}，目标为{expected}，未切换或合成")
         if self.state=="return":
             if (not v.center_only() or not similar(self.result,v.region()) or
                     not similar(self.mark,v.filter_mark()) or v.value("type")!=typ):
@@ -663,19 +829,6 @@ class Engine:
                 return self.halt("合成按钮未就绪")
             self.exhausted=True
             return v.back(typ,"不足 9 件，退回剩余物品") or self.halt("找不到退回左箭头")
-        if n==1 and v.center_only() and v.value("type")==typ and self.mark is None:
-            return v.back(typ,"退回中心格物品") or self.halt("中心格有物品，未找到左箭头")
-        if n:
-            # Never merge pre-existing inputs. Return them first and start
-            # a fresh fill with verified backpack-only provenance.
-            if (not self.recovered and self.state=="clean"
-                    and self.mark is None and v.value("type")==typ):
-                back=v.back(typ,"退回上次残留物品，重新填充")
-                if back:
-                    self.recovered=True
-                    return back
-                return self.halt("魔方内已有物品，未找到退回左箭头")
-            return self.halt("魔方内已有物品，无法验证来源")
         if v.value("type")!=typ:
             if not v.value("type"):
                 return self.halt("未知填充类型")
@@ -687,9 +840,8 @@ class Engine:
 
     def open_box(self,b):
         x,y,w,h=b.box
-        right=self.settings.all_at_once
-        return Action("open",("全开" if right else "单开")+b.label[:4],
-                      (x+w//2,y+h//3),right,(b.label[0],b.value))
+        return Action("open","全开"+b.label[:4],
+                      (x+w//2,y+h//3),True,(b.label[0],b.value))
 
     def deposit(self,v):
         if not v.find("panel") and not v.find("entry"):

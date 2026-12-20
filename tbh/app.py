@@ -1,0 +1,1177 @@
+"""TBH control panel. Live actions require explicit arming for each session."""
+import ctypes
+import time
+import logging
+import os
+import sys
+import json
+from dataclasses import asdict
+from .scheduler import delay_ms,wake_reason
+from .history import History
+from .pages import Pages
+from .panel_help import PanelHelp
+from .presets import Presets, parse_options
+from datetime import datetime
+from types import SimpleNamespace
+from .tray import Tray
+from logging.handlers import RotatingFileHandler
+from math import ceil
+import tkinter as tk
+from tkinter import filedialog, simpledialog
+import customtkinter as ui
+import copy
+from collections import deque
+import win32api
+import win32gui
+from . import controls
+from .automation import Engine, Settings, View
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from PIL import Image, ImageDraw, ImageTk
+import cv2 as cv
+import numpy as np
+from .vision import analyze, read, advice, IMAGES, template, best
+from .vision import detect_scale, SCALE_STEPS, FILL_TYPES, BAG_ONLY, BAG_STORE
+
+OBSERVE_INTERVAL = 5.0
+log = logging.getLogger("monitor")
+DATA_DIR = Path(os.getenv("LOCALAPPDATA") or Path.home()) / "TBH-guaji"
+ERROR_DIR = DATA_DIR / "errors"
+VERSION="0.13.2"
+SCALES=["自动"]+[f"{n}%" for n in SCALE_STEPS]
+
+
+def preferences(settings=None,scale="100%",profile=None):
+    path=DATA_DIR/"settings.json"
+    defaults=Settings(store=True,gear=True)
+    try:
+        if settings is not None:
+            DATA_DIR.mkdir(parents=True,exist_ok=True)
+            tmp=path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(dict(options=asdict(settings),scale=scale,profile=profile)),encoding="utf8")
+            tmp.replace(path)
+            return
+        data=json.loads(path.read_text(encoding="utf8"))
+        options=data["options"]
+        if isinstance(options,dict):
+            options.setdefault("smart",False)
+            options.setdefault("quiet",False)
+        if data["scale"] not in SCALES:
+            raise ValueError("配置无效")
+        return parse_options(options),data["scale"]
+    except FileNotFoundError:
+        pass
+    except (OSError,ValueError,KeyError,TypeError):
+        log.warning("无法读写设置",exc_info=True)
+    return defaults,"自动"
+
+
+def save_error(reason, info, items, scale, state):
+    """Persist only game renders. The foreground fallback can contain desktop pixels."""
+    try:
+        ERROR_DIR.mkdir(parents=True, exist_ok=True)
+        base = ERROR_DIR / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        notes = [reason, f"状态 {state} · 缩放 {scale:.0%}",
+                 "识别 " + ", ".join(i.label for i in items if i.label),
+                 "九宫格 " + str([i.value for i in items if i.kind=="cell"])]
+        try:
+            if info and info.get("mode")=="窗口采集":
+                raw = info["raw"]
+                hwnd,x,y,w,h = info["window"]
+                notes.append("报错原帧 " + info["stamp"])
+            else:
+                hwnd,x,y,w,h = target()
+                raw = window_frame(hwnd,w,h)
+                if raw[::8,::8].std()<3:
+                    raise RuntimeError("游戏画面为空")
+                notes.append("报错后补采游戏窗口")
+            mx,my = win32api.GetCursorPos()
+            notes.append(f"游戏内鼠标位置 ({mx-x}, {my-y})")
+            ok, data = cv.imencode(".png", raw, [cv.IMWRITE_PNG_COMPRESSION, 2])
+            if not ok:
+                raise RuntimeError("PNG 编码失败")
+            base.with_suffix(".png").write_bytes(data.tobytes())
+            log.info("报错截图 %s", base.with_suffix(".png"))
+        except Exception as exc:
+            notes.append(f"截图失败 {exc}")
+            log.warning("无法保存游戏截图 %s", exc)
+        base.with_suffix(".txt").write_text("\n".join(notes), encoding="utf8")
+        log.info("诊断记录 %s", base.with_suffix(".txt"))
+    except Exception:
+        log.exception("保存诊断记录失败")
+
+
+def target():
+    import win32gui as win
+    found = []
+    def visit(h, _):
+        if win.IsWindowVisible(h) and win.GetWindowText(h).strip().lower()=="taskbarhero":
+            found.append(h)
+    win.EnumWindows(visit, None)
+    if len(found)!=1:
+        raise RuntimeError("需要一个已打开的 TaskBarHero 窗口")
+    h = found[0]
+    if win.IsIconic(h):
+        raise controls.Inactive("游戏已最小化 · 等待恢复")
+    x,y = win.ClientToScreen(h,(0,0))
+    _,_,w,height = win.GetClientRect(h)
+    if min(w,height)<60:
+        raise RuntimeError("游戏窗口过小")
+    return h,x,y,w,height
+
+
+def window_frame(hwnd,w,h):
+    import win32gui as win
+    import win32ui
+    from ctypes import wintypes
+    render = ctypes.windll.user32.PrintWindow
+    render.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
+    create = ctypes.windll.gdi32.CreateDCW
+    create.restype = wintypes.HDC
+    src = win32ui.CreateDCFromHandle(create("DISPLAY",None,None,None))
+    mem = src.CreateCompatibleDC()
+    bitmap = win32ui.CreateBitmap()
+    try:
+        bitmap.CreateCompatibleBitmap(src,w,h)
+        old = mem.SelectObject(bitmap)
+        try:
+            mem.FillSolidRect((0,0,w,h),0)
+            if not render(hwnd,mem.GetSafeHdc(),3):
+                raise RuntimeError("窗口没有返回画面")
+            data=np.frombuffer(bitmap.GetBitmapBits(True),np.uint8)
+            return data.reshape(h,w,4)[:,:,:3].copy()
+        finally:
+            mem.SelectObject(old)
+    finally:
+        mem.DeleteDC()
+        src.DeleteDC()
+        win.DeleteObject(bitmap.GetHandle())
+
+
+def fetch(path, scale,fast=False,hint=1.0):
+    if path:
+        frame = read(path)
+    else:
+        import win32gui as win
+        before = target()
+        hwnd,x,y,w,h = before
+        try:
+            frame=window_frame(hwnd,w,h)
+            if frame[::8,::8].std()<3:
+                raise RuntimeError("窗口画面为空")
+            mode="窗口采集"
+        except Exception as exc:
+            if win.GetForegroundWindow()!=hwnd:
+                raise controls.Inactive(f"后台采集失败 · {exc}") from exc
+            import mss
+            with mss.mss() as capture:
+                frame = np.asarray(capture.grab((x,y,x+w,y+h)))[:,:,:3].copy()
+            mode="前台采集"
+            if win.GetForegroundWindow()!=hwnd:
+                raise controls.Inactive("前台已变化，等待下一次采集")
+        if target()!=before:
+            raise controls.Inactive("窗口已变化 · 重新定位中")
+    automatic=scale is None
+    if automatic:
+        scale=detect_scale(frame,hint)
+        if scale is None and not path:
+            raise controls.Inactive("未定位菜单开关，等待重新校准或手动选择缩放")
+        scale=scale or 1.0
+    findings = analyze(frame,scale,fast=fast)
+    if automatic and not path and not any(i.kind=="toggle" and i.value for i in findings):
+        raise controls.Inactive("缩放未通过战斗区复核，等待重新校准")
+    if not path and target()!=before:
+        raise controls.Inactive("前台窗口已变化")
+    info={"raw":frame,"scale":scale}
+    if not path:
+        info.update(mode=mode,window=before,stamp=time.strftime("%H:%M:%S"))
+    return SimpleNamespace(info=info),findings
+
+
+def render_preview(info,findings,expected=BAG_ONLY):
+    pic=Image.fromarray(cv.cvtColor(info["raw"],cv.COLOR_BGR2RGB))
+    if "window" in info:
+        pic.info["window"]=info["window"]
+    draw = ImageDraw.Draw(pic)
+    for i in findings:
+        x,y,w,h = i.box
+        color = "#38e4c1"
+        if i.kind=="cell" and i.value==0:
+            color="#a0a9b1"
+        if i.kind=="full" or (i.kind=="source" and i.value!=expected) or (i.kind=="cell" and i.value is None):
+            color="#ff795e"
+        draw.rectangle((x,y,x+w-1,y+h-1),outline=color,width=3)
+    return pic
+
+
+def opening_feedback(window,point,scale,original):
+    """Only inspect a small patch of the clicked chest during the opening animation."""
+    hwnd,_,_,w,h=window
+    x,y=point
+    def crop(frame):
+        a,b=round(56*scale),round(35*scale)
+        patch=frame[max(0,y-b):y+b,max(0,x-a):x+a]
+        return cv.resize(cv.cvtColor(patch,cv.COLOR_BGR2GRAY),(112,70))
+    prev=crop(original)
+    t=template("chest-open-lid")
+    peak=0
+    for _ in range(7):
+        time.sleep(.065)
+        if win32gui.GetForegroundWindow()!=hwnd or controls.stop_key():
+            break
+        img=crop(window_frame(hwnd,w,h))
+        score=best(img,t)[0]
+        peak=max(peak,score)
+        if best(img,template("21-48-17")[17:58,15:98])[0]>.84:
+            return False
+        if score>.78 and np.mean(cv.absdiff(img,prev))>14:
+            log.info("检测到开盖动画 %.3f",score)
+            return True
+    log.info("开盖模板峰值 %.3f",peak)
+    return False
+
+
+class Session:
+    def __init__(self,settings,manual=False,boxes_only=False,*,once=False):
+        self.engine=Engine(settings,manual,boxes_only,once=once)
+        self.quiet=controls.QuietInput() if settings.quiet and not (manual or boxes_only or once) else None
+        self.scale=None
+        self.bound=None
+        self.cursor=None
+        self.waiting=True
+        self.feedback=None
+        self.skips=0
+        self.pause_until=0.
+        self.pause_length=0.
+        self.note="请切回游戏，F8 停止"
+
+    def suspend(self,reason):
+        if self.quiet:
+            self.quiet.release()
+        self.waiting=True
+        self.note=str(reason)
+        self.pause_until=self.pause_length=0.
+
+    def park_pointer(self,v,*,map_action=False):
+        portal=v.find("panel","传送门") if map_action else None
+        if portal:
+            x,y,w,h=portal.box
+            idle=(x+w//2,y+h//2)
+        elif v.origin:
+            idle=v.cube_action("idle","",100,40).point
+        else:
+            return
+        controls.ensure_front(self.bound,target)
+        if self.pointer_ready():
+            dest=(self.bound[1]+idle[0],self.bound[2]+idle[1])
+            if win32gui.WindowFromPoint(dest)==self.bound[0]:
+                if self.quiet:
+                    self.quiet.check()
+                win32api.SetCursorPos(dest)
+                if self.quiet:
+                    self.quiet.own_input()
+                self.cursor=dest
+
+    def pointer_ready(self,expected=None):
+        pos=win32api.GetCursorPos()
+        anchor=self.cursor if expected is None else expected
+        now=time.monotonic()
+        if pos!=anchor or expected is not None:
+            if self.quiet:
+                self.quiet.release()
+            distance=max(abs(a-b) for a,b in zip(pos,anchor))
+            self.pause_length=max(self.pause_length,.5 if distance<=8 else 2.)
+            self.pause_until=now+self.pause_length
+            self.cursor=pos
+        if now<self.pause_until:
+            self.note="鼠标移动 · 静止后自动继续，F8 停止"
+            return False
+        self.pause_until=self.pause_length=0.
+        return True
+
+    def process(self,pic,items,scale):
+        e=self.engine
+        window=pic.info["window"]
+        if win32gui.GetForegroundWindow()!=window[0]:
+            return self.suspend("等待游戏回到前台")
+        if not self.bound:
+            self.bound=window
+            self.scale=scale
+            self.cursor=win32api.GetCursorPos()
+        if window!=self.bound or scale!=self.scale:
+            if window[0]!=self.bound[0]:
+                return e.halt("游戏窗口已更换")
+            self.bound=window
+            self.scale=scale
+            return self.suspend("游戏位置或缩放改变，重新定位")
+        controls.ensure_front(window,target)
+        if self.quiet:
+            self.quiet.check()
+        if not self.pointer_ready():
+            return
+        self.waiting=False
+        before=copy.deepcopy(e)
+        v=View(pic.info["raw"],items,scale)
+        planned_at=time.monotonic()
+        a=e.step(v,planned_at)
+        self.note=e.message
+        if v.origin and e.grid_waits==2:
+            self.park_pointer(v)
+        if a:
+            self.note="复核 · "+a.label
+            return a,before,planned_at
+
+    def commit(self,pic,items,scale,planned):
+        a,previous,planned_at=planned
+        raw=pic.info["raw"]
+        v=View(raw,items,scale)
+        if pic.info["window"]!=self.bound or scale!=self.scale:
+            self.engine=previous
+            return self.suspend("游戏已移动，重新定位")
+        controls.ensure_front(self.bound,target)
+        if self.quiet:
+            self.quiet.check()
+        if not self.pointer_ready():
+            self.engine=previous
+            return
+        # Use fresh pixels with the original round clock.
+        if copy.deepcopy(previous).step(v,planned_at)!=a:
+            self.engine=previous
+            if a.key in ("open","boss","scroll","仓库","tab","store","魔方","传送门"):
+                self.note="画面变化，重新观察"
+                return
+            return self.engine.halt("复核时画面发生变化，取消点击")
+        try:
+            self.cursor=controls.click(self.bound,a,raw,target,self.cursor,self.quiet)
+            self.engine.sent(a,v)
+            if a.key in ("plague_tab","chapter","plague_enter","farm"):
+                self.park_pointer(v,map_action=True)
+            if a.key=="select":
+                # Let the dropdown close before leaving auto-fill. Its tooltip
+                # can persist above the new cursor position and hide a row.
+                time.sleep(.20)
+                self.park_pointer(v)
+        except controls.PointerMoved as moved:
+            self.engine=previous
+            self.pointer_ready(moved.expected)
+            return
+        except controls.FrameChanged:
+            self.engine=previous
+            if self.skips>=2:
+                raise
+            self.skips+=1
+            self.note="画面变化，重新观察"
+            return
+        self.skips=0
+        if a.key=="open":
+            self.feedback=(self.bound,a.point,scale,raw)
+        self.note=self.engine.message
+        log.info("%s %s %s","滚轮" if a.key=="scroll" else "点击",a.label,a.point)
+
+
+def shortcut_session(key,*,use_warehouse=False):
+    if key not in (1,2,3,4):
+        raise ValueError("未知快捷键")
+    cfg=Settings(store=key==2,gear=key==3,jewels=key==4,
+                 use_warehouse=use_warehouse and key in (3,4))
+    return Session(cfg,manual=key!=1,boxes_only=key==1)
+
+
+BG="#101115"
+PANEL="#1b1d23"
+CARD="#2a2d36"
+TEXT="#f4f3f0"
+SOFT="#a2a7b5"
+ACCENT="#64d9b1"
+GOLD="#ffbf56"
+RED="#ff8587"
+FONT="Microsoft YaHei UI"
+
+
+class Monitor:
+    def __init__(self,root):
+        self.root=root
+        ui.set_appearance_mode("dark")
+        root.title("TBH  ·  挂机助手  "+VERSION)
+        dpi=ctypes.windll.user32.GetDpiForWindow(root.winfo_id())/96 or 1
+        sw,sh=root.winfo_screenwidth()/dpi,root.winfo_screenheight()/dpi
+        width,height=min(1110,int(sw-40)),min(704,int(sh-85))
+        root.geometry(f"{width}x{height}+{max(0,int((sw-width)*dpi/2))}+{max(0,int((sh-height)*dpi/2-25))}")
+        root.minsize(990,580)
+        root.configure(fg_color=BG)
+        self.worker=ThreadPoolExecutor(max_workers=1)
+        self.history=History(DATA_DIR)
+        self.pages=Pages(root,self.history)
+        self.current=self.pic=self.session=self.planned=None
+        self.epoch=self.frames=0
+        self.live=False
+        self.files=sorted(IMAGES.glob("*.png"))
+        self.events=deque(maxlen=8)
+        self.debug=tk.BooleanVar(value=False)
+        self.tray=Tray(root)
+        self.preview=None
+        saved,scale=preferences()
+        self.presets=Presets(DATA_DIR,saved)
+        self.loading=False
+        try:
+            preferred=json.loads((DATA_DIR/"settings.json").read_text(encoding="utf8")).get("profile")
+        except (OSError,ValueError,AttributeError):
+            preferred=None
+        self.profile=tk.StringVar(value=self.presets.match(saved,preferred if isinstance(preferred,str) else None))
+        self.scale=tk.StringVar(value=scale)
+        self.flags={key:(tk.IntVar if key=="interval" else tk.BooleanVar)(value=value)
+                    for key,value in asdict(saved).items()}
+        for var in [self.scale,*self.flags.values()]:
+            var.trace_add("write",self.settings_changed)
+        self.labels={}
+        self.options=[]
+
+        def frame(parent,color=PANEL,radius=14,**kw):
+            return ui.CTkFrame(parent,fg_color=color,corner_radius=radius,**kw)
+
+        def label(parent,text="",size=13,color=TEXT,bold=False,key=None,**kw):
+            obj=ui.CTkLabel(parent,text=text,font=(FONT,size,"bold" if bold else "normal"),
+                            text_color=color,anchor="w",justify="left",height=size+7,**kw)
+            if key:
+                self.labels[key]=obj
+            return obj
+
+        def button(parent,title,fn,width=90,height=32,bg=CARD,fg=TEXT,hover="#383c47"):
+            return ui.CTkButton(parent,text=title,command=fn,width=width,height=height,
+                corner_radius=8,fg_color=bg,text_color=fg,hover_color=hover,
+                font=(FONT,14 if height>36 else 13,"bold" if height>36 else "normal"))
+
+        head=frame(root,BG)
+        head.pack(fill="x",padx=23,pady=(17,15))
+        logo=Image.open(IMAGES/"魔方入口.png").convert("RGBA")
+        logo.putalpha(Image.eval(logo.convert("L"),lambda v: 0 if v<38 else 255))
+        self.logo=ui.CTkImage(logo,size=(37,37))
+        ui.CTkLabel(head,image=self.logo,text="").pack(side="left")
+        self.icon=ImageTk.PhotoImage(logo)
+        root.after(300,lambda:root.iconphoto(True,self.icon))
+        label(head,"TBH 挂机助手",20,TEXT,True).pack(side="left",padx=(10,14))
+        label(head,"",12,ACCENT,True,"mode",fg_color="#232b2c",corner_radius=7,
+              padx=10,pady=3).pack(side="left")
+        button(head,"停止   F8",self.stop,96,34,"#39262b",RED,"#552e36").pack(side="right")
+        button(head,"定时观察",lambda:self.start(None),94,34).pack(side="right",padx=10)
+        button(head,"收至托盘",self.minimize,90,34).pack(side="right")
+        ui.CTkSwitch(head,text="调试预览",font=(FONT,13),width=108,variable=self.debug,
+                     command=self.toggle_preview,progress_color=GOLD,button_color=TEXT,
+                     switch_width=34,switch_height=18).pack(side="right",padx=13)
+
+        main=frame(root,BG)
+        main.pack(expand=True,fill="both",padx=22,pady=(0,18))
+        side=frame(main,width=448)
+        side.pack(side="right",fill="y",padx=(14,0))
+        side.pack_propagate(False)
+        self.help=PanelHelp(root)
+
+        def row():
+            line=frame(side,radius=0,height=1)
+            line.pack(fill="x",padx=18,expand=True)
+            return line
+
+        def divider():
+            tk.Frame(side,bg="#393c46",height=1).pack(fill="x",padx=18)
+
+        def heading(title,note):
+            line=row()
+            label(line,title,16,TEXT,True).pack(side="left")
+            label(line,note,12,SOFT).pack(side="right")
+
+        def switch(parent,key,title):
+            opt=ui.CTkSwitch(parent,text=title,variable=self.flags[key],width=100,
+                            font=(FONT,14,"bold"),switch_width=35,switch_height=19,
+                            progress_color=GOLD,fg_color="#494d59",button_color=TEXT)
+            opt.pack(side="left")
+            self.options.append(opt)
+            self.help.icon(parent,title).pack(side="left",padx=2)
+
+        title=row()
+        label(title,"挂机方案",16,TEXT,True).pack(side="left")
+        self.help.icon(title,"挂机方案").pack(side="left",padx=(3,0))
+        self.picker=ui.CTkComboBox(title,variable=self.profile,values=list(self.presets.entries()),
+                state="readonly",command=self.apply_profile,width=200,height=32,font=(FONT,13),
+                fg_color=CARD,border_width=0,button_color=CARD)
+        self.picker.pack(side="left",padx=16,expand=True,fill="x")
+        self.manage=button(title,"方案管理",self.manage_profiles,94,32)
+        self.manage.pack(side="right")
+        self.options.append(self.manage)
+        divider()
+        heading("开箱与整理","先右键全开，满包或清箱后整理")
+        storage=row()
+        switch(storage,"store","存入材料")
+        store_note=label(storage,"",12,SOFT)
+        store_note.pack(side="right")
+
+        def explain_storage(*_):
+            if self.flags["store"].get() and self.flags["materials"].get():
+                text="先存仓库，存入的材料也可能被合成" if self.flags["use_warehouse"].get() else "先存仓库，只合成背包剩余材料"
+                store_note.configure(text=text,text_color=GOLD)
+            else:
+                store_note.configure(text="满包时优先存入材料仓库",text_color=SOFT)
+
+        for key in ("store","materials","use_warehouse"):
+            self.flags[key].trace_add("write",explain_storage)
+        explain_storage()
+        tasks=row()
+        label(tasks,"魔方填充",14,TEXT,True).grid(row=0,column=0,sticky="w")
+        self.help.icon(tasks,"魔方填充").grid(row=0,column=1,padx=(3,14))
+        for i,(key,name,_,_) in enumerate(FILL_TYPES):
+            opt=ui.CTkCheckBox(tasks,text=name,variable=self.flags[key],width=96,
+                checkbox_width=18,checkbox_height=18,corner_radius=5,border_width=1,
+                font=(FONT,14,"bold"),fg_color=GOLD,hover_color="#846331",
+                checkmark_color=BG,border_color=SOFT,text_color=TEXT)
+            opt.grid(row=i//3,column=2+i%3,sticky="w",padx=3,pady=3)
+            self.options.append(opt)
+        source_row=row()
+        label(source_row,"物品来源",14,TEXT,True).pack(side="left")
+        self.help.icon(source_row,"物品来源").pack(side="left",padx=(3,12))
+        self.source_buttons={}
+        for use_store,title in ((False,BAG_ONLY),(True,BAG_STORE)):
+            opt=button(source_row,title,lambda value=use_store:self.flags["use_warehouse"].set(value),109 if use_store else 80,30)
+            opt.pack(side="left",padx=2)
+            self.source_buttons[use_store]=opt
+            self.options.append(opt)
+        self.source_note=label(source_row,"",12,SOFT,True)
+        self.source_note.pack(side="right")
+        self.flags["use_warehouse"].trace_add("write",self.sync_source)
+        self.sync_source()
+        divider()
+        heading("挂机设置","单轮整理不使用以下设置")
+        timing=row()
+        label(timing,"回合间隔",14,SOFT).pack(side="left")
+        self.help.icon(timing,"回合间隔").pack(side="left",padx=(3,10))
+        intervals=frame(timing,BG,7)
+        intervals.pack(side="right",fill="x",expand=True)
+        self.interval_buttons={}
+        for minutes in (5,10,20,None):
+            opt=button(intervals,f"{minutes} 分钟" if minutes else "自定义",
+                       lambda n=minutes:self.choose_interval(n),72,32,BG)
+            opt.pack(side="left",fill="x",expand=True,padx=1,pady=2)
+            self.interval_buttons[minutes]=opt
+            self.options.append(opt)
+        self.flags["interval"].trace_add("write",self.sync_interval)
+        self.sync_interval()
+        modes=row()
+        switch(modes,"smart","智能调度")
+        quiet=frame(modes,radius=0,width=190,height=28)
+        quiet.pack(side="right")
+        quiet.pack_propagate(False)
+        switch(quiet,"quiet","低打扰")
+        divider()
+        plague=row()
+        switch(plague,"plague","瘟疫之地")
+        label(plague,"污染度 ≥450 进入，耗尽后回 3-9",13,SOFT).pack(side="right")
+        boss=row()
+        switch(boss,"boss","3-10 首领连刷")
+        label(boss,"会用尽可用钥匙",13,"#ffb395").pack(side="right")
+        label(row(),"F8 只停止助手，游戏仍可能继续消耗钥匙。",13,SOFT).pack(side="left")
+        divider()
+        actions=row()
+        for manual,title,caption in [(False,"开始挂机","按方案循环执行"),(True,"立即整理一轮","完成即停，不进 3-10")]:
+            group=frame(actions,radius=0)
+            group.pack(side="left",expand=True)
+            colors=(CARD,TEXT,"#383c47") if manual else (GOLD,"#241907","#ffd182")
+            btn=button(group,title,lambda once=manual:self.arm(once),164,44,*colors)
+            btn.grid(row=0,column=0)
+            self.help.icon(group,title).grid(row=0,column=1,padx=(4,0))
+            label(group,caption,12,SOFT).grid(row=1,column=0,pady=(5,0))
+            if manual:
+                self.clean=btn
+            else:
+                self.go=btn
+
+        metrics=frame(main)
+        metrics.pack(fill="x",pady=(0,12))
+        for j,(k,title) in enumerate([("boxes","宝箱待领"),("storage","材料仓库"),("bag","魔方来源"),("grid","合成槽")]):
+            metrics.columnconfigure(j,weight=1,uniform="card")
+            cell=frame(metrics)
+            cell.grid(row=0,column=j,sticky="ew",padx=17,pady=11)
+            label(cell,title,12,SOFT).pack(fill="x")
+            label(cell,"—",17,TEXT,True,k).pack(fill="x",pady=(2,0))
+            if j:
+                frame(metrics,CARD,0,width=1,height=36).grid(row=0,column=j,sticky="w")
+        summary=frame(main)
+        summary.pack(fill="x",pady=(0,12))
+        timer=frame(summary)
+        timer.pack(side="right",padx=18,pady=12)
+        label(timer,"下回合倒计时",12,SOFT).pack(anchor="e")
+        label(timer,"--:--",24,GOLD,True,"timer").pack(anchor="e")
+        status=frame(summary)
+        status.pack(side="left",padx=18,pady=12,fill="x",expand=True)
+        label(status,"",12,SOFT,key="stamp").pack(fill="x")
+        label(status,"",15,ACCENT,True,"status",wraplength=360).pack(fill="x",pady=(4,0))
+        stats=frame(main)
+        stats.pack(fill="x",pady=(0,12))
+        summary_stats=frame(stats,radius=0)
+        summary_stats.pack(side="left",padx=16,pady=10,expand=True,fill="x")
+        label(summary_stats,"本次运行",15,TEXT,True).pack(anchor="w")
+        label(summary_stats,"",12,SOFT,key="details",wraplength=192).pack(anchor="w",pady=(4,0))
+        for key,name in [("fused","合成"),("deposits","存入变化 / 尝试"),("opened","开箱")]:
+            cell=frame(stats,radius=0)
+            cell.pack(side="right",expand=True,padx=8,pady=9)
+            label(cell,name,12,SOFT).pack()
+            label(cell,"0",18,GOLD,True,key).pack()
+        preview=frame(main)
+        preview.pack(expand=True,fill="both")
+        tools=frame(preview)
+        tools.pack(fill="x",padx=15,pady=(12,10))
+        label(tools,"运行记录",15,TEXT,True,"section").pack(side="left")
+        self.records=frame(preview)
+        label(preview,"游戏前台空闲时按 Ctrl + Alt + 数字    1 开箱    2 存材料    3 合装备    4 合饰品",12,SOFT).pack(side="bottom",pady=(0,8))
+        self.records.pack(fill="both",expand=True,padx=17,pady=(0,10))
+        for i in range(self.events.maxlen):
+            row=frame(self.records)
+            row.pack(fill="x",pady=4)
+            label(row,"",12,SOFT,key=f"time{i}",width=78).pack(side="left")
+            label(row,"",13,TEXT,key=f"event{i}").pack(side="left")
+        self.dropdown=ui.CTkComboBox(tools,variable=self.scale,width=72,height=29,state="readonly",
+            values=SCALES,
+            fg_color=CARD,button_color=CARD,border_width=0,command=lambda _:self.start(self.current))
+        self.dropdown.pack(side="right")
+        for page in ("Steam 查价","收益统计"):
+            button(tools,page,lambda p=page:self.pages.open(p),76,29).pack(side="right",padx=(0,6))
+        for text,fn,width in [("›",lambda:self.step(1),25),("‹",lambda:self.step(-1),25),("回放",self.open,46)]:
+            button(tools,text,fn,width,29).pack(side="right",padx=(0,5))
+        self.canvas=tk.Canvas(preview,bg="#0d0e11",highlightthickness=0,width=1,height=1)
+        root.bind("<Unmap>",self.on_minimize,add="+")
+        self.canvas.bind("<Configure>",lambda e:self.draw())
+        root.protocol("WM_DELETE_WINDOW",self.close)
+        root.bind("<F8>",lambda e:self.stop())
+        root.bind("<Left>",lambda e:self.step(-1) if not self.session else None)
+        root.bind("<Right>",lambda e:self.step(1) if not self.session else None)
+        self.start(None)
+        self.watch()
+
+    def expected_source(self):
+        if self.session:
+            return self.session.engine.settings.source
+        return BAG_STORE if self.flags["use_warehouse"].get() else BAG_ONLY
+
+    def sync_source(self,*_):
+        enabled=self.flags["use_warehouse"].get()
+        for use_store,opt in self.source_buttons.items():
+            active=enabled==use_store
+            bg,fg=("#512e32",RED) if use_store else ("#494032",GOLD)
+            opt.configure(fg_color=bg if active else BG,text_color=fg if active else SOFT,
+                          hover_color=bg if active else CARD)
+        self.source_note.configure(text="会消耗仓库物品" if enabled else "合成不可撤销",
+                                   text_color=RED if enabled else SOFT)
+
+    def sync_interval(self,*_):
+        minutes=self.flags["interval"].get()
+        selected=minutes if minutes in self.interval_buttons else None
+        for value,opt in self.interval_buttons.items():
+            active=value==selected
+            opt.configure(fg_color="#494032" if active else BG,
+                          text_color=GOLD if active else TEXT,
+                          hover_color="#57492f" if active else CARD)
+        self.interval_buttons[None].configure(text="自定义" if selected else f"{minutes} 分钟")
+
+    def choose_interval(self,minutes):
+        if self.session:
+            return
+        if minutes is None:
+            minutes=simpledialog.askinteger("自定义间隔","每轮结束后休息多少分钟？（1～1440）",
+                parent=self.root,initialvalue=self.flags["interval"].get(),minvalue=1,maxvalue=1440)
+        if minutes is not None and not self.session:
+            self.flags["interval"].set(minutes)
+
+    def settings_changed(self,*_):
+        if not self.loading:
+            cfg=Settings(**{k:v.get() for k,v in self.flags.items()})
+            self.profile.set(self.presets.match(cfg,self.profile.get()))
+            preferences(cfg,self.scale.get(),self.profile.get())
+
+    def apply_profile(self,name):
+        if self.session or name not in self.presets.entries():
+            return
+        cfg=self.presets.entries()[name]
+        self.loading=True
+        try:
+            self.profile.set(name)
+            for key,value in asdict(cfg).items():
+                self.flags[key].set(value)
+        finally:
+            self.loading=False
+        self.settings_changed()
+        self.report("已切换 · "+name+(" · 开始后将消耗全部可用钥匙" if cfg.boss else ""),GOLD if cfg.boss else ACCENT)
+
+    def manage_profiles(self):
+        if self.session:
+            return
+        window=ui.CTkToplevel(self.root,fg_color=BG)
+        window.title("挂机方案管理")
+        window.geometry("450x290")
+        window.resizable(False,False)
+        window.transient(self.root)
+        window.grab_set()
+        def line(text,color=TEXT,size=13):
+            obj=ui.CTkLabel(window,text=text,anchor="w",justify="left",wraplength=390,
+                            text_color=color,font=(FONT,size))
+            obj.pack(fill="x",padx=22,pady=4)
+            return obj
+        line("当前方案    "+self.profile.get(),ACCENT,17)
+        line("保存当前开关和回合间隔。导入后只加入列表，切换方案不会自动执行。窗口缩放始终沿用本机设置。",SOFT)
+        entry=ui.CTkEntry(window,placeholder_text="新方案名称",height=34)
+        entry.pack(fill="x",padx=22,pady=8)
+        entry.focus_set()
+        actions=ui.CTkFrame(window,fg_color="transparent")
+        actions.pack(fill="x",padx=22,pady=4)
+        status=line(self.presets.error or "修改开关不会覆盖已存方案。如需删除，先在主界面选中自定义方案。",SOFT)
+        def run(action):
+            if self.session:
+                return window.destroy()
+            cfg=Settings(**{k:v.get() for k,v in self.flags.items()})
+            name=self.profile.get()
+            try:
+                if action=="另存为":
+                    name=entry.get().strip()
+                    self.presets.add(name,cfg)
+                    self.profile.set(name)
+                elif action=="删除当前":
+                    self.presets.remove(name)
+                    self.profile.set(self.presets.match(cfg))
+                elif action=="导入":
+                    path=filedialog.askopenfilename(parent=window,filetypes=[("方案","*.json")])
+                    if not path:
+                        return
+                    name=self.presets.import_file(Path(path))
+                else:
+                    path=filedialog.asksaveasfilename(parent=window,defaultextension=".json",
+                             initialfile="TBH方案.json",filetypes=[("方案","*.json")])
+                    if not path:
+                        return
+                    self.presets.export(Path(path),name,cfg)
+            except (OSError,ValueError,RecursionError) as err:
+                status.configure(text=str(err)[:90],text_color=RED)
+                return
+            self.picker.configure(values=list(self.presets.entries()))
+            self.settings_changed()
+            window.destroy()
+            self.report(action+"完成 · "+name)
+        for i,action in enumerate(("另存为","导入","导出","删除当前")):
+            btn=ui.CTkButton(actions,text=action,width=94,height=34,fg_color=CARD,
+                            text_color=RED if i==3 else TEXT,command=lambda a=action:run(a))
+            btn.grid(row=0,column=i,padx=3)
+            if i==3 and self.profile.get() not in self.presets.saved:
+                btn.configure(state="disabled")
+
+    def on_minimize(self,event):
+        if event.widget is self.root and self.root.state()=="iconic":
+            self.root.after_idle(self.minimize)
+
+    def minimize(self):
+        if self.tray.visible:
+            return
+        try:
+            self.tray.add()
+        except Exception:
+            log.exception("托盘不可用")
+            self.root.deiconify()
+            self.report("托盘不可用，已保留窗口",RED)
+            return
+        self.root.withdraw()
+        if self.live:
+            self.clear_preview()
+
+    def restore(self):
+        self.tray.request_restore=False
+        self.tray.remove()
+        self.root.deiconify()
+        self.root.lift()
+
+    def clear_preview(self):
+        self.pic=self.preview=None
+        self.canvas.delete("all")
+
+    def show_preview(self):
+        self.debug.set(True)
+        self.records.pack_forget()
+        self.canvas.pack(expand=True,fill="both",padx=14,pady=(0,14))
+        self.show("section","调试预览")
+
+    def toggle_preview(self):
+        if self.debug.get():
+            self.show_preview()
+            if self.current:
+                self.start(self.current)
+            elif self.live and not self.session:
+                self.start(None)
+        else:
+            self.clear_preview()
+            self.canvas.pack_forget()
+            self.records.pack(fill="both",expand=True,padx=17,pady=(0,10))
+            self.show("section","运行记录")
+
+    def show(self,k,text,color=None):
+        label=self.labels[k]
+        if label.cget("text")!=text or (color and label.cget("text_color")!=color):
+            label.configure(text=text,**({"text_color":color} if color else {}))
+
+    def report(self,text,color=ACCENT):
+        self.show("status",text,color)
+        if not self.events or self.events[0][1]!=text:
+            self.events.appendleft((time.strftime("%H:%M:%S"),text))
+            for i,(stamp,event) in enumerate(self.events):
+                self.show(f"time{i}",stamp)
+                self.show(f"event{i}",event[:36],color if i==0 else SOFT)
+            log.info("%s",text)
+
+    def watch(self):
+        if self.tray.request_restore:
+            self.restore()
+        if self.session and controls.stop_key():
+            self.stop("F8 已停止")
+        foreground=win32gui.GetForegroundWindow()
+        try:
+            available=(not self.session and self.current is None and not controls.stop_key()
+                       and foreground and win32gui.GetWindowText(foreground).strip().lower()=="taskbarhero")
+        except win32gui.error:
+            available=False
+        conflicts=self.tray.shortcuts(bool(available))
+        if conflicts:
+            self.report("快捷键已占用 · Ctrl+Alt+"+", ".join(map(str,conflicts)),GOLD)
+        key=self.tray.hotkey
+        self.tray.hotkey=None
+        if available and key:
+            try:
+                if target()[0]==foreground:
+                    self.tray.shortcuts(False)
+                    self.activate(shortcut_session(key,use_warehouse=self.flags["use_warehouse"].get()))
+            except (RuntimeError,win32gui.error) as err:
+                self.report(str(err),RED)
+        self.root.after(50 if self.session else 100,self.watch)
+
+    def close(self):
+        self.finish_history()
+        if hasattr(self.history,"db"):
+            self.history.db.close()
+        self.pages.network.shutdown(wait=False,cancel_futures=True)
+        self.epoch+=1
+        self.session=None
+        self.tray.close()
+        self.worker.shutdown(wait=False,cancel_futures=True)
+        self.root.destroy()
+
+    def step(self,delta):
+        idx=self.files.index(self.current) if self.current in self.files else 0
+        self.start(self.files[(idx+delta)%len(self.files)])
+
+    def open(self):
+        self.stop()
+        f=filedialog.askopenfilename(initialdir=IMAGES,filetypes=[("图片","*.png *.jpg *.jpeg *.bmp")])
+        if f:
+            self.start(Path(f))
+
+    def stop(self,why="已停止 · 保留上次画面"):
+        self.finish_history()
+        if self.tray.visible or self.root.state()=="iconic":
+            self.restore()
+        if self.session:
+            e=self.session.engine
+            if e.plague_phase in ("entering","active"):
+                why="请检查瘟疫之地是否仍在战斗 · "+why
+            if e.boss_active or (e.pending and e.pending.key=="boss"):
+                why="请检查 3-10 是否仍在消耗钥匙 · "+why
+        self.show("timer","--:--")
+        self.epoch+=1
+        self.live=False
+        self.session=self.planned=None
+        self.show("mode","已停止",RED)
+        self.report(why,RED)
+        for opt in self.options+[self.go,self.clean]:
+            opt.configure(state="normal")
+        self.dropdown.configure(state="readonly")
+        self.picker.configure(state="readonly")
+
+    def finish_history(self):
+        if self.session:
+            self.history.update(self.session.engine,finish=True)
+
+    def arm(self,manual):
+        cfg=Settings(**{k:v.get() for k,v in self.flags.items()})
+        if manual and not (cfg.store or cfg.fill_types):
+            return self.activate(shortcut_session(1))
+        self.activate(Session(cfg,once=manual))
+
+    def activate(self,session):
+        log.info("启动 %s · %s · %s",VERSION,session.engine.settings,session.engine.types)
+        if not session.quiet:
+            try:
+                win32gui.SetForegroundWindow(target()[0])
+            except Exception as err:
+                log.warning("切换到游戏失败 %s",err)
+        self.minimize()
+        if self.tray.visible:
+            self.start(None,session)
+    def start(self,path,session=None):
+        self.finish_history()
+        if session:
+            self.history.begin()
+        self.epoch+=1
+        self.current=path
+        self.session=session
+        self.planned=None
+        self.feedback=None
+        self.live=path is None
+        self.last_error=None
+        self.clear_preview()
+        self.show("timer","--:--")
+        if path and not self.debug.get():
+            self.show_preview()
+        for opt in self.options+[self.go,self.clean]:
+            opt.configure(state="disabled" if session else "normal")
+        self.dropdown.configure(state="disabled" if session else "readonly")
+        self.picker.configure(state="disabled" if session else "readonly")
+        self.show("mode",("单独开箱" if session.engine.boxes_only else "开箱并整理" if session.engine.once else "单轮整理" if session.engine.manual else "自动挂机") if session else ("截图回放" if path else "仅观察"),GOLD if session else ACCENT)
+        self.show("stamp",path.name if path else "连接游戏中")
+        self.report(session.note if session else "正在识别画面…")
+        if session:
+            for key in ("opened","deposits","fused"):
+                self.show(key,"0")
+        self.request(self.epoch)
+
+    def pause_input(self,reason):
+        s=self.session
+        if self.planned and (not s.engine.pending or self.planned[0].key=="reopen"):
+            s.engine=self.planned[1]
+        self.planned=None
+        s.suspend(reason)
+        self.history.update(s.engine,True)
+        self.show("mode","已暂停",GOLD)
+        self.report(s.note,GOLD)
+        self.root.after(500,self.request,self.epoch)
+
+    def request(self,epoch):
+        if epoch!=self.epoch:
+            return
+        probing=False
+        if self.session and self.session.engine.state=="rest":
+            engine=self.session.engine
+            now=time.monotonic()
+            remaining=ceil(engine.wake_at-now)
+            if remaining>0:
+                self.show("timer",f"{remaining//60:02d}:{remaining%60:02d}")
+                self.history.update(engine)
+                if engine.settings.smart is not True or now<engine.next_probe:
+                    self.root.after(1000,self.request,epoch)
+                    return
+                engine.next_probe=now+OBSERVE_INTERVAL
+                probing=True
+            else:
+                self.show("timer","00:00")
+                self.show("mode","自动挂机",ACCENT)
+                self.session.note="等待游戏回到前台"
+        if self.session and not probing:
+            s=self.session
+            if not s.bound:
+                try:
+                    window=target()
+                except controls.Inactive as err:
+                    return self.pause_input(err)
+                except RuntimeError as err:
+                    return self.stop(str(err))
+                if win32gui.GetForegroundWindow()!=window[0]:
+                    return self.pause_input("等待游戏回到前台 · F8 停止")
+            if s.bound and not win32gui.IsWindow(s.bound[0]):
+                return self.stop("游戏窗口已关闭")
+            if s.bound and win32gui.GetForegroundWindow()!=s.bound[0]:
+                return self.pause_input("等待游戏回到前台 · F8 停止")
+            if s.quiet:
+                try:
+                    s.quiet.check()
+                except controls.Inactive as err:
+                    return self.pause_input(err)
+            if s.pause_until and not s.pointer_ready():
+                self.root.after(75,self.request,epoch)
+                return
+        self.next_check=time.monotonic()+OBSERVE_INTERVAL
+        choice=self.scale.get()
+        requested=None if choice=="自动" else float(choice[:-1])/100
+        self.factor=requested or getattr(self,"factor",1.0)
+        hint=self.factor
+        fast=probing or (self.session is not None and not self.session.waiting
+              and self.session.engine.grid_waits<2
+              and not (self.session.engine.pending and self.session.engine.waits==3))
+        def capture(path,scale,feedback):
+            opened=opening_feedback(*feedback) if feedback else False
+            pic,items=fetch(path,scale,fast,hint)
+            pic.info["opened"]=opened
+            pic.info["probe"]=probing
+            return pic,items
+        feedback=getattr(self.session,"feedback",None)
+        if self.session:
+            self.session.feedback=None
+        task=self.worker.submit(capture,self.current,requested,feedback)
+        self.poll(epoch,task)
+
+    def refresh(self,items):
+        boxes=[i for i in items if i.kind=="chest"]
+        total=sum(i.value or 0 for i in boxes)
+        count=str(total)+("+" if any(i.value is None for i in boxes) else "") if boxes else "—"
+        if any(i.kind=="full" for i in items):
+            count="FULL"
+        visible=any(i.kind=="toggle" and i.value for i in items)
+        if count=="—" and visible and not any(i.kind=="animation" for i in items):
+            count="0"
+        self.show("boxes",count+(" 件" if count[0].isdigit() else ""),GOLD if count=="FULL" else ACCENT)
+        panels={i.label for i in items if i.kind=="panel"}
+        tab=any(i.kind=="storage" and i.label=="材料页" for i in items)
+        self.show("storage","已选中" if tab else "其他页" if "仓库" in panels else "未检测到",TEXT if tab else SOFT)
+        values={i.kind:i.value for i in items}
+        source=values.get("source")
+        missing="未识别" if "魔方" in panels else "未打开" if visible else "—"
+        self.show("bag",source or missing,(RED if source!=self.expected_source() else ACCENT) if source else SOFT)
+        n=values.get("cube")
+        self.show("grid",f"{values.get('type','')}  {n} / 9" if n is not None else missing,TEXT if n is not None else SOFT)
+        lines=[i.label for i in items if i.kind in ("chest","full","animation")]
+        self.show("details","   ".join(lines) or ("暂无待领宝箱" if visible else "等待识别"))
+        self.draw()
+
+    def poll(self,epoch,task):
+        if epoch!=self.epoch:
+            task.cancel()
+            return
+        if not task.done():
+            self.root.after(15,self.poll,epoch,task)
+            return
+        delay=None
+        pic,items=None,[]
+        try:
+            pic,items=task.result()
+            self.factor=pic.info.get("scale",self.factor)
+            self.last_error=None
+            if self.debug.get() and not self.tray.visible:
+                self.pic=render_preview(pic.info,items,self.expected_source())
+            if self.live:
+                self.frames+=1
+                info=pic.info
+                self.show("stamp",f"{info['mode']}    {info['stamp']}    {self.factor:.0%}    第 {self.frames} 帧")
+                log.info("%s #%s %s",info["stamp"],self.frames,", ".join(i.label for i in items if i.label))
+            if self.session:
+                s=self.session
+                e=s.engine
+                if pic.info.get("probe"):
+                    blocked={name for name,until in e.retry_at.items() if until>time.monotonic()}
+                    reason=wake_reason(View(info["raw"],items,self.factor),e.settings,e.key_probe,blocked)
+                    if reason and win32gui.GetForegroundWindow()==info["window"][0]:
+                        e.wake_at=time.monotonic()
+                        self.report(reason+" · 提前开始下一轮",GOLD)
+                    elif reason:
+                        self.report(reason+" · 等待游戏回到前台")
+                    else:
+                        self.report("智能调度 · 等待掉落")
+                    self.refresh(items)
+                    self.root.after(100 if reason else 1000,self.request,epoch)
+                    return
+                if pic.info.get("opened"):
+                    e.saw_open=True
+                if self.planned:
+                    s.commit(pic,items,self.factor,self.planned)
+                    self.planned=None
+                    e=s.engine
+                else:
+                    self.planned=s.process(pic,items,self.factor)
+                if s.waiting and not e.halted and not s.pause_until:
+                    return self.pause_input(s.note)
+                self.history.update(e,bool(s.pause_until))
+                if e.state!="rest":
+                    self.show("timer","--:--")
+                    if not e.manual and not e.boxes_only and not e.once:
+                        mode="3-10 连刷" if e.boss_active else "自动挂机"
+                        if e.plague_phase in ("entering","active","return","check"):
+                            mode="瘟疫之地"
+                        self.show("mode",mode,GOLD)
+                if isinstance(e.warning,str):
+                    save_error(e.warning,info,items,self.factor,e.state)
+                    self.report(e.warning,GOLD)
+                    e.warning=None
+                for key in ("opened","fused"):
+                    self.show(key,str(getattr(e,key)))
+                self.show("deposits",f"{e.store_changes}/{e.deposits}")
+                if not s.pause_until and e.state=="rest" and "未确认" in e.message:
+                    save_error(e.message,info,items,self.factor,e.state)
+                if e.halted:
+                    if not e.message.startswith("本轮整理结束") and "单独开箱结束" not in e.message and not e.message.endswith("本轮跳过"):
+                        save_error(e.message,info,items,self.factor,e.state)
+                    self.refresh(items)
+                    return self.stop(e.message)
+                self.report(s.note,GOLD)
+                if self.planned:
+                    delay=10
+                elif s.pause_until:
+                    self.show("mode","鼠标暂停",GOLD)
+                    delay=150
+                elif e.state=="rest":
+                    if s.quiet:
+                        s.quiet.restore(s.bound,s.cursor)
+                    s.bound=s.cursor=None
+                    s.waiting=True
+                    self.show("mode","回合休息",GOLD)
+                    self.show("timer",f"{e.settings.interval:02d}:00")
+                    delay=1000
+                elif s.feedback:
+                    delay=1
+                else:
+                    delay=delay_ms(e)
+            else:
+                self.report(advice(items,self.expected_source()))
+            self.refresh(items)
+        except Exception as err:
+            if isinstance(err,controls.Inactive):
+                if self.session:
+                    return self.pause_input(err)
+                self.report(str(err),GOLD)
+                self.root.after(5000,self.request,epoch)
+                return
+            log.exception("操作中止")
+            if self.live and self.last_error!=str(err):
+                self.last_error=str(err)
+                save_error(str(err),pic.info if pic else None,items,self.factor,
+                           self.session.engine.state if self.session else "观察")
+            self.clear_preview()
+            self.refresh([])
+            self.show("stamp",time.strftime("%H:%M:%S")+" · 采集未完成")
+            if self.session:
+                return self.stop(str(err))
+            self.report(str(err),RED)
+        if self.live:
+            if delay is None:
+                delay=max(0,ceil((self.next_check-time.monotonic())*1000))
+            self.root.after(delay,self.request,epoch)
+
+    def draw(self):
+        if self.pic is None or not self.debug.get() or self.tray.visible:
+            return
+        w,h=self.canvas.winfo_width(),self.canvas.winfo_height()
+        if min(w,h)<40:
+            return
+        picture=self.pic
+        if "window" in picture.info:
+            # Ignore the transparent desktop above the game in the preview only.
+            mask=picture.convert("L").point(lambda value: 255 if value>40 else 0)
+            # Exclude the FPS counter at the upper left.
+            mask.paste(0,(0,0,110,32))
+            bounds=mask.getbbox()
+            if bounds:
+                x,y,r,b=bounds
+                picture=picture.crop((max(0,x-8),max(0,y-8),r+8,b+8))
+        ratio=min((w-18)/picture.width,(h-18)/picture.height,3)
+        size=tuple(max(1,round(v*ratio)) for v in picture.size)
+        self.preview=ImageTk.PhotoImage(picture.resize(size,Image.Resampling.NEAREST if ratio>=1 else Image.Resampling.LANCZOS))
+        self.canvas.delete("all")
+        self.canvas.create_image(w//2,h//2,image=self.preview)
+
+
+def main():
+    log.setLevel(logging.INFO)
+    log_dir = DATA_DIR if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[1] / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log.addHandler(RotatingFileHandler(log_dir / "monitor.log",
+                                      maxBytes=250000,backupCount=1,encoding="utf8"))
+    ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+    root=ui.CTk()
+    Monitor(root)
+    root.mainloop()

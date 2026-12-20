@@ -1,26 +1,39 @@
 """Named automation settings; display scale stays local to the monitor."""
 from dataclasses import asdict
 import json
-from automation import Settings
+from .automation import Settings
 
 
 BUILTINS={
-    "日常整理":Settings(store=True,gear=True,all_at_once=True),
-    "低打扰挂机":Settings(store=True,gear=True,all_at_once=True,smart=True,quiet=True),
-    "只开宝箱":Settings(store=False,all_at_once=True),
-    "首领清钥匙":Settings(store=True,gear=True,all_at_once=True,smart=True,boss=True),
+    "日常整理":Settings(store=True,gear=True),
+    "低打扰挂机":Settings(store=True,gear=True,smart=True,quiet=True),
+    "只开宝箱":Settings(store=False),
+    "首领清钥匙":Settings(store=True,gear=True,smart=True,boss=True),
 }
 CUSTOM="未保存的修改"
+
+
+def parse_options(options):
+    if not isinstance(options,dict):
+        raise ValueError("方案内容无效")
+    values=options.copy()
+    # Old files could disable right-click. Never carry that choice forward.
+    legacy=values.pop("all_at_once",True)
+    minutes=values.setdefault("interval",10)
+    for key in ("materials","reliquaries","relics","plague","use_warehouse"):
+        values.setdefault(key,False)
+    if (type(legacy) is not bool or values.keys()!=asdict(Settings()).keys()
+            or type(minutes) is not int or not 1<=minutes<=1440
+            or any(type(v) is not bool for k,v in values.items() if k!="interval")):
+        raise ValueError("方案内容无效，请检查开关及回合间隔")
+    return Settings(**values)
 
 
 def validate(name,options):
     if (not isinstance(name,str) or not name or len(name)>18 or name!=name.strip()
             or not name.isprintable() or name in (*BUILTINS,CUSTOM)):
         raise ValueError("请使用 1～18 个字符的自定义方案名")
-    if (not isinstance(options,dict) or options.keys()!=asdict(Settings()).keys()
-            or any(type(value) is not bool for value in options.values())):
-        raise ValueError("方案内容无效，请使用本版本导出的文件")
-    return Settings(**options)
+    return parse_options(options)
 
 
 def load_file(path):

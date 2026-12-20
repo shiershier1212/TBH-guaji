@@ -1,12 +1,16 @@
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 import numpy as np
-from automation import Engine, Settings, View
-from vision import Finding, IMAGES, read, analyze
+from tbh.automation import Engine, Settings, View
+from tbh.vision import Finding, IMAGES, read, analyze
+
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
 
 def replay(name):
-    raw=read(IMAGES.parent/"docs"/(name+".png"))
+    raw=read(FIXTURES/(name+".png"))
     return View(raw,analyze(raw))
 
 
@@ -14,7 +18,7 @@ class BossTests(unittest.TestCase):
     def test_inline_keys(self):
         raw=np.zeros((300,900,3),np.uint8)
         patch=raw[76:226,103:233]
-        patch[:]=read(IMAGES.parent/"docs"/"钥匙单行14.png")
+        patch[:]=read(FIXTURES/"钥匙单行14.png")
         marker=Finding("toggle","菜单开关",(800,135,51,49),1,True)
         def available():
             return View(raw,[marker]).has_keys()
@@ -26,7 +30,7 @@ class BossTests(unittest.TestCase):
         self.assertFalse(available())  # 0/1
         patch[119:135,68:77]=0
         self.assertFalse(available())  # missing numerator
-        patch[119:135,68:77]=read(IMAGES.parent/"docs"/"钥匙单行14.png")[119:135,59:68]
+        patch[119:135,68:77]=read(FIXTURES/"钥匙单行14.png")[119:135,59:68]
         self.assertTrue(available())  # 1/1
         patch[119:135,77:96]=0
         self.assertFalse(available())
@@ -66,7 +70,7 @@ class BossTests(unittest.TestCase):
         self.assertTrue(View(raw,[marker]).has_keys())
         raw[185:201,151:202]=0
         self.assertFalse(View(raw,[marker]).has_keys())
-        raw[76:226,103:233]=read(IMAGES.parent/"docs"/"keys-zero.png")
+        raw[76:226,103:233]=read(FIXTURES/"keys-zero.png")
         v=View(raw,[marker])
         self.assertFalse(v.has_keys())
         self.assertTrue(v.keys_empty)
@@ -78,7 +82,7 @@ class BossTests(unittest.TestCase):
         marker=Finding("toggle","菜单开关",(0,0,50,50),1,True)
         for v in (farm,boss,changed):
             v.items.append(marker)
-        e=Engine(Settings(boss=True,all_at_once=True))
+        e=Engine(Settings(boss=True))
         with patch.object(farm,"has_keys",return_value=True):
             action=e.step(farm)
             self.assertEqual(action.key,"boss")
@@ -116,7 +120,7 @@ class BossTests(unittest.TestCase):
         v.items=[i for i in v.items if i.kind!="toggle"]
         v.items.extend([Finding("toggle","菜单开关",(0,0,50,50),1,True),
                         Finding("cube","0/9",(0,0,50,50),1,0)])
-        e=Engine(Settings(gear=True,boss=True,all_at_once=True))
+        e=Engine(Settings(gear=True,boss=True))
         e.state="clean"
         e.boss_active=True
         self.assertEqual(e.step(v).data,("橙",1))

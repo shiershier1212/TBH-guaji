@@ -1,7 +1,7 @@
 import unittest
 import cv2 as cv
 import numpy as np
-from vision import IMAGES, analyze, read, advice
+from tbh.vision import IMAGES, analyze, read, advice
 
 
 def sample(name):
@@ -44,6 +44,18 @@ class VisionTests(unittest.TestCase):
                     self.assertEqual(values(items,"type"),[typ])
                     self.assertEqual(values(items,"source"),["仅背包"])
 
+    def test_menu_icons_on_closed_fill_button(self):
+        menu=sample("魔方-自动填充类型")
+        for name,x,y in [("材料",113,155),("圣物匣",99,259),("圣物",113,311)]:
+            frame=pix("21-49-50")
+            frame[565:601,94:130]=menu[y-18:y+18,x-18:x+18]
+            for scale in (.6,.8,1,1.25,1.5):
+                with self.subTest(name=name,scale=scale):
+                    image=cv.resize(frame,None,fx=scale,fy=scale)
+                    self.assertEqual(values(analyze(image,scale),"type"),[name])
+        frame[550:613,85:140]=0
+        self.assertEqual(values(analyze(frame),"type"),[])
+
     def test_dark_item_and_obscured_cell(self):
         a=sample("魔方-装备自动填充后")
         x,y,_,_=next(i.box for i in analyze(a) if i.kind=="cell")
@@ -62,6 +74,15 @@ class VisionTests(unittest.TestCase):
         self.assertIn("停止合成",advice(analyze(panel)))
         panel[628:689,68:195]=cv.resize(sample("魔方-背包加仓库"),(127,61))
         self.assertEqual(values(analyze(panel),"source"),["背包 + 仓库"])
+
+    def test_tightly_cropped_sources(self):
+        bag=sample("魔方-仅背包")[7:54,6:120]
+        both=sample("魔方-背包加仓库")[2:]
+        self.assertEqual(values(analyze(bag),"source"),["仅背包"])
+        self.assertEqual(values(analyze(both),"source"),["背包 + 仓库"])
+        self.assertNotIn("停止合成",advice(analyze(both),"背包 + 仓库"))
+        both[:,:70]=0
+        self.assertFalse(values(analyze(both),"source"))
 
     def test_occlusion(self):
         self.assertFalse(values(analyze(sample("魔方-功能下拉框")),"cube"))

@@ -2,7 +2,7 @@ import unittest
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 from pathlib import Path
-import app
+from tbh import app
 
 
 class LightweightMonitor(unittest.TestCase):
@@ -18,11 +18,12 @@ class LightweightMonitor(unittest.TestCase):
     def test_focus_loss_cancels_unsent_plan(self):
         s=app.Session(app.Settings(gear=True))
         before=app.copy.deepcopy(s.engine)
-        s.engine.recovered=True
+        s.engine.exhausted=True
         m=Mock(session=s,planned=(Mock(),before,0))
         app.Monitor.pause_input(m,"切出游戏")
         self.assertIsNone(m.planned)
-        self.assertFalse(s.engine.recovered)
+        self.assertIs(s.engine,before)
+        self.assertFalse(s.engine.exhausted)
         self.assertFalse(s.engine.halted)
         self.assertTrue(s.waiting)
     def test_halt_saves_original_game_pixels_without_preview(self):
@@ -67,7 +68,7 @@ class LightweightMonitor(unittest.TestCase):
         engine=monitor.session.engine
         engine.state="rest"
         engine.wake_at=700
-        with patch("app.time.monotonic",return_value=101):
+        with patch("tbh.app.time.monotonic",return_value=101):
             app.Monitor.request(monitor,3)
         monitor.show.assert_called_once_with("timer","09:59")
         monitor.worker.submit.assert_not_called()
