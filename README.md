@@ -59,4 +59,16 @@ python -m venv .venv
 | `logs/` | 本地源码运行日志 |
 | `build/`、`dist/` | 打包中间文件和生成的 EXE |
 
-[游戏界面说明](docs/游戏界面说明.md) · [技术方案](docs/技术方案.md) · [开源助手对比与优化清单](docs/开源助手对比与优化清单.md)
+[游戏界面说明](docs/游戏界面说明.md) · [技术方案](docs/技术方案.md)
+
+## 参考项目与致谢
+
+感谢以下项目的作者和贡献者公开分享源码与设计思路。
+
+| 项目 | 借鉴的设计 |
+| --- | --- |
+| [FaithlessKnight/TaskbarHero-Harvest](https://github.com/FaithlessKnight/TaskbarHero-Harvest) | 在物品转移后核对操作结果。本助手会对比存材料前后的堆叠数量，无法确认变化时将结果记为未知。 |
+| [Marcus-Xu-04/MAA-Task-Bar-Hero](https://github.com/Marcus-Xu-04/MAA-Task-Bar-Hero) | 按实际关卡状态安排任务。本助手会在点击后核对是否进入 3-10，战斗中优先领取橙色宝箱，返回 3-9 后再检查钥匙。 |
+| [LucasSpinola/task-hero-auto](https://github.com/LucasSpinola/task-hero-auto) | 用户操作鼠标时暂停自动点击，并为开箱、存材料和合成提供独立快捷键。 |
+
+更多调研细节见[开源助手对比与优化清单](docs/开源助手对比与优化清单.md)。其中的背包滚动扫描、物品品质识别等仍是待验证的方案。
