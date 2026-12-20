@@ -1,0 +1,39 @@
+name: Windows release
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+          architecture: x64
+      - name: Check release version
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path tbh/app.py -Pattern '^VERSION\s*=\s*"(\d+\.\d+\.\d+)"').Matches.Groups[1].Value
+          if (!$version -or $env:GITHUB_REF_NAME -cne "v$version") {
+            throw "Tag must match VERSION in tbh/app.py"
+          }
+      - name: Install, test and build
+        shell: cmd
+        run: call build.bat --ci
+      - name: Publish executable and SHA256
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $name = "TBH挂机助手-$env:GITHUB_REF_NAME-Windows-x64.exe"
+          Rename-Item -LiteralPath 'dist/TBH挂机助手.exe' -NewName $name
+          $hash = (Get-FileHash "dist/$name" -Algorithm SHA256).Hash
+          "$hash  $name" | Set-Content "dist/$name.sha256" -Encoding utf8NoBOM
+          gh release create $env:GITHUB_REF_NAME "dist/$name" "dist/$name.sha256" --verify-tag --generate-notes --title "TBH 挂机助手 $env:GITHUB_REF_NAME"

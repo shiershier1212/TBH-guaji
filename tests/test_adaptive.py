@@ -16,10 +16,10 @@ class AdaptiveTests(unittest.TestCase):
         cls.stash=with_items(snap("材料仓库-一键存入"),cls.marker)
         cls.blue=Finding("chest","蓝色宝箱",(10,20,68,70),1,4)
         cls.white=Finding("chest","浅色宝箱",(90,20,68,70),1,1)
-        cls.cube=with_items(snap("PixPin_2026-12-19_21-49-50"),cls.marker)
+        cls.cube=with_items(snap("魔方-装备空槽"),cls.marker)
 
     def test_scales(self):
-        raw=read(IMAGES/"PixPin_2026-12-19_21-47-14.png")
+        raw=read(IMAGES/"游戏全景.png")
         for p in SCALE_STEPS:
             with self.subTest(p=p):
                 scaled=cv.resize(raw,None,fx=p/100,fy=p/100)

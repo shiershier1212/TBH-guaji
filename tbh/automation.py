@@ -82,7 +82,7 @@ class View:
 
     def fusion_mode(self):
         return self.origin and best(self.area(143,106,135,63),
-                                    template("21-49-50")[118:152,165:248])[0]>.86
+                                    template("魔方-装备空槽")[118:152,165:248])[0]>.86
 
     def filter_mark(self):
         a=self.area(407,116,133,42)

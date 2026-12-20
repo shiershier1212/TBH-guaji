@@ -18,15 +18,15 @@ def with_items(v,*items):
 class Flow(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.base=snap("PixPin_2026-12-19_21-49-50")
-        cls.full=snap("PixPin_2026-12-19_21-48-17").find("full")
+        cls.base=snap("魔方-装备空槽")
+        cls.full=snap("宝箱-橙色满包").find("full")
         cls.toggle=Finding("toggle","菜单开关",(12,12,50,50),1,True)
         cls.stash=snap("材料仓库-一键存入")
         cls.filled=snap("魔方-装备自动填充后")
         cls.partial=snap("魔方-装备不足")
         cls.result=snap("魔方-合成结果")
         cls.amulet=snap("魔方-饰品空槽")
-        cls.box=snap("PixPin_2026-12-19_21-47-46")
+        cls.box=snap("宝箱-蓝色")
 
     def send(self,e,v,key):
         a=e.step(v)

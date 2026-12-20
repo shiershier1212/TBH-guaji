@@ -27,8 +27,6 @@ def read(path):
 
 @lru_cache(None)
 def template(name):
-    if name[0].isdigit():
-        name = "PixPin_2026-12-19_" + name
     return cv.cvtColor(read(IMAGES / (name + ".png")), cv.COLOR_BGR2GRAY)
 
 
@@ -54,7 +52,7 @@ def fill_icons():
     menu = template("魔方-自动填充类型")
     icons = {name: menu[y-18:y+18, x-18:x+18] for _, name, x, y in FILL_TYPES}
     # Prefer actual closed-button samples when available.
-    icons["装备"] = template("21-49-50")[561:605,91:132]
+    icons["装备"] = template("魔方-装备空槽")[561:605,91:132]
     icons["饰品"] = template("魔方-饰品空槽")[564:605,91:131]
     return icons
 
@@ -182,10 +180,10 @@ def analyze(img, scale=1.0, *, fast=False):
         return score,(left+u,top+v)
 
     for name, key, roi in [
-        ("仓库", "21-49-01", (255, 21, 369, 72)),
-        ("英雄", "21-49-27", (254, 26, 367, 79)),
-        ("传送门", "21-49-35", (224, 12, 407, 68)),
-        ("魔方", "21-49-50", (255, 26, 372, 79)),
+        ("仓库", "仓库面板", (255, 21, 369, 72)),
+        ("英雄", "英雄面板", (254, 26, 367, 79)),
+        ("传送门", "传送门面板", (224, 12, 407, 68)),
+        ("魔方", "魔方-装备空槽", (255, 26, 372, 79)),
     ]:
         x1, y1, x2, y2 = roi
         score, (x, y) = locate(template(key)[y1:y2, x1:x2],"panel")
@@ -210,7 +208,7 @@ def analyze(img, scale=1.0, *, fast=False):
             continue
         # A dropdown covering the grid invalidates the cell readings.
         if best(g[oy+535:oy+630, ox+65:ox+360],
-                template("21-49-50")[569:600, 150:277])[0] < .78:
+                template("魔方-装备空槽")[569:600, 150:277])[0] < .78:
             continue
         sx, sy = ox+68, oy+628
         s = source(g[sy:sy+61, sx:sx+127])
@@ -260,7 +258,7 @@ def analyze(img, scale=1.0, *, fast=False):
         if score >= .85:
             add("entry", name, x,y,t.shape[1],t.shape[0],score)
 
-    full = template("21-48-17")[17:58,15:98]
+    full = template("宝箱-橙色满包")[17:58,15:98]
     if H >= 41 and W >= 83:
         fx,fy=(anchor_x-1050,anchor_y-210) if local else (0,0)
         m = cv.matchTemplate(g[fy:,fx:], full, cv.TM_CCOEFF_NORMED)
@@ -275,8 +273,8 @@ def analyze(img, scale=1.0, *, fast=False):
     if score >= .86:
         add("animation","开箱特效 · 数量未知",x,y,60,46,score)
     for key, name, dx, dy in [
-        ("21-47-38","橙",3,50), ("21-47-46","蓝",4,53),
-        ("21-47-53","浅",1,52), ("22-02-20","浅",2,49)
+        ("宝箱-橙色","橙",3,50), ("宝箱-蓝色","蓝",4,53),
+        ("宝箱-浅色","浅",1,52), ("宝箱-浅色备用","浅",2,49)
     ]:
         t = template(key)[7:49,28:86]
         score, (x,y) = locate(t,"battle")

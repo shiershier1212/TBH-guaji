@@ -222,7 +222,7 @@ def opening_feedback(window,point,scale,original):
         img=crop(window_frame(hwnd,w,h))
         score=best(img,t)[0]
         peak=max(peak,score)
-        if best(img,template("21-48-17")[17:58,15:98])[0]>.84:
+        if best(img,template("宝箱-橙色满包")[17:58,15:98])[0]>.84:
             return False
         if score>.78 and np.mean(cv.absdiff(img,prev))>14:
             log.info("检测到开盖动画 %.3f",score)

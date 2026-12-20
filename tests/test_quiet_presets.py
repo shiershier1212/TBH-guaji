@@ -63,7 +63,7 @@ class QuietTests(TestCase):
 
     def test_keyboard_between_plan_and_commit(self):
         s=app.Session(Settings(quiet=True))
-        v=snap("PixPin_2026-12-19_21-47-46")
+        v=snap("宝箱-蓝色")
         pic=app.SimpleNamespace(info=dict(window=self.window,raw=v.g))
         with patch.object(app.controls,"ensure_front"),patch.object(app.controls,"click") as click:
             planned=s.process(pic,v.items,1)
