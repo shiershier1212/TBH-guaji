@@ -1,0 +1,716 @@
+"""One observation -> at most one action. No direct access to Windows."""
+from dataclasses import dataclass
+import cv2 as cv
+import numpy as np
+import time
+from vision import template, best, material_changed
+from scheduler import Round
+
+
+@dataclass(frozen=True)
+class Settings:
+    store: bool = True
+    gear: bool = False
+    jewels: bool = False
+    all_at_once: bool = False
+    boss: bool = False
+    smart: bool = False
+
+
+@dataclass(frozen=True)
+class Action:
+    key: str
+    label: str
+    point: tuple
+    right: bool = False
+    data: object = None
+
+
+class View:
+    def __init__(self, frame, items, scale=1):
+        self.items = items
+        self.scale = scale
+        self.g = frame if frame.ndim==2 else cv.cvtColor(frame, cv.COLOR_BGR2GRAY)
+        if scale != 1:
+            self.g = cv.resize(self.g,None,fx=1/scale,fy=1/scale)
+        self.origin = None
+        panel = self.find("panel","魔方")
+        if panel:
+            x,y = self.xy(panel)
+            self.origin = (x-255,y-26)
+
+    def find(self, kind, name=None):
+        return next((i for i in self.items if i.kind==kind and
+                     (name is None or i.label==name)),None)
+
+    def value(self,kind):
+        item=self.find(kind)
+        return item.value if item else None
+
+    def xy(self,item):
+        return tuple(round(n/self.scale) for n in item.box[:2])
+
+    def action(self,key,label,item,**options):
+        x,y,w,h=item.box
+        return Action(key,label,(x+w//2,y+h//2),**options)
+
+    def area(self,x,y,w,h):
+        a,b=self.origin
+        if a+x<0 or b+y<0:
+            return np.empty((0,0),np.uint8)
+        return self.g[b+y:b+y+h,a+x:a+x+w]
+
+    def cube_action(self,key,label,x,y,data=None):
+        a,b=self.origin
+        return Action(key,label,(round((a+x)*self.scale),round((b+y)*self.scale)),data=data)
+
+    def fusion_mode(self):
+        return self.origin and best(self.area(143,106,135,63),
+                                    template("21-49-50")[118:152,165:248])[0]>.86
+
+    def filter_mark(self):
+        a=self.area(407,116,133,42)
+        return cv.resize(a,(48,16)) if a.size else None
+
+    def materials(self):
+        tab=self.find("storage","材料页")
+        if tab:
+            x,y=self.xy(tab)
+            grid=self.g[y+218:y+602,x+152:x+552]
+            if grid.shape==(384,400):
+                return grid.copy()
+
+    def option(self,desired):
+        # Locate both rows, not just an inferred offset under the dropdown.
+        menu=template("魔方-自动填充类型")
+        area=self.area(66,622,313,171)
+        s1,(x,y)=best(area,menu[88:119,127:190])
+        s2,(u,v)=best(area,menu[192:223,127:190])
+        if min(s1,s2)<.77 or abs(x-u)>9 or abs(v-y-105)>8:
+            return None
+        return self.cube_action("select","选择"+desired,66+x+30,622+(y if desired=="装备" else v)+15,desired)
+
+    def region(self):
+        a=self.area(197,271,232,232)
+        return cv.resize(a,(96,96)) if a.shape==(232,232) else None
+
+    def center_only(self):
+        return [i.value for i in self.items if i.kind=="cell"]==[0,0,0,0,1,0,0,0,0]
+
+    def back(self,typ,label):
+        t=template("魔方-成品回包")[457:497,144:183]
+        score,(x,y)=best(self.area(125,430,74,90),t)
+        if score>=.87 and abs(x-23)<=5 and abs(y-32)<=5:
+            return self.cube_action("back",label,125+x+19,430+y+20,typ)
+
+    def has_keys(self):
+        self.keys_empty=False
+        # Match the battle strip's 3-10 marker, cost, slash and white numerator.
+        toggle=self.find("toggle")
+        if not toggle or not toggle.value:
+            return False
+        x,y=self.xy(toggle)
+        roi=self.g[max(0,y-135):y+150,max(0,x-800):max(0,x-450)]
+        ref=template("战斗区首领钥匙")
+        score,(a,b)=best(roi,ref[31:50,46:87])
+        if score<.91 or a<46 or b<31:
+            return False
+        patch=roi[b-31:b+119,a-46:a+84]
+        if patch.shape!=ref.shape:
+            return False
+        # With fewer than 100 keys the cost stays on the same line.
+        # Anchor on /1 and inspect the numerator only, never the cost.
+        inline,(dx,dy)=best(patch[115:139,66:101],template("key-cost-inline"))
+        if inline>=.84:
+            end,top=66+dx,115+dy
+            row=patch[top:top+16]
+            if dx<=8 and best(row[:,end-11:end+2],template("钥匙数字零"))[0]>=.68:
+                self.keys_empty=True
+                return False
+            for right in (end,end-9):
+                digit=row[1:15,right-9:right]
+                if not 12<=int((digit>185).sum())<=68:
+                    return False
+                if best(row[:,right-11:right+2],template("钥匙数字零"))[0]<.68:
+                    return True
+            return False
+        if best(patch[128:149,57:89],ref[131:145,70:80])[0]<.87:
+            return False
+        score,(u,v)=best(patch[107:126,72:104],ref[110:122,85:94])
+        if score<.82:
+            return False
+        digits=patch[107+v:119+v,72+u-9:72+u]
+        if not 10<=int((digits>185).sum())<=68:
+            return False
+        if u>=7:
+            left=patch[107+v:119+v,72+u-18:72+u-9]
+            return 10<=int((left>185).sum())<=68
+        # Single remaining digit. Reject a white zero as well as red/blank.
+        region=patch[106+v:121+v,72+u-12:72+u+1]
+        return best(region,template("钥匙数字零"))[0]<.68
+
+    def stage(self):
+        panel=self.find("panel","传送门")
+        if not panel:
+            return None
+        x,y=self.xy(panel)
+        x-=227
+        y-=12
+        if x+175<0 or y<0:
+            return None
+        # A cropped portal screenshot may omit the left frame.
+        area=self.g[y:y+750,x+175:x+490]
+        ref=template("传送门-折磨-第3章")
+        if best(area[90:241,:285],ref[98:232,185:446])[0]<.90:
+            return None
+        nodes=area[365:540,99:276]
+        if best(nodes,ref[386:516,300:426])[0]>.87:
+            return "farm",x,y
+        if (best(nodes,template("首领战地图")[5:145,21:150])[0]>.87 or
+                best(nodes,template("首领战返回悬停"))[0]>.88):
+            return "boss",x,y
+        # 3-7 and 3-6 move up together when the top of the map is hidden.
+        score,(dx,dy)=best(area[342:690,13:250],ref[587:671,226:405])
+        if score>.88 and 342+dy<582:
+            # The map only accepts wheel input over a level marker.
+            return "scroll",x+188+dx+25,y+342+dy+65
+
+    def scroll_map(self,stage):
+        _,x,y=stage
+        return Action("scroll","向上滚动查找 3-10",
+                      (round(x*self.scale),round(y*self.scale)))
+
+    def enter_boss(self,stage):
+        _,x,y=stage
+        return Action("boss","进入折磨 3-10",(round((x+309)*self.scale),round((y+407)*self.scale)))
+
+    def ready(self):
+        button=self.find("cube")
+        return (button and button.value==9 and "蓝色" in button.label
+                and best(self.area(381,548,167,70),
+                         template("魔方-装备自动填充后")[560:602,402:525])[0]>.83)
+
+
+def similar(a,b):
+    return a is not None and b is not None and np.mean(cv.absdiff(a,b))<5
+
+
+class Engine:
+    def __init__(self,settings=Settings(),manual=False,boxes_only=False):
+        self.settings=settings
+        self.boxes_only=boxes_only
+        self.state="observe"
+        self.pending=None
+        self.waits=0
+        self.halted=False
+        self.message="等待游戏画面"
+        self.need_clean=True
+        self.batch=Round()
+        self.missing=0
+        self.grid_waits=0
+        self.reopening=False
+        self.reopen_waits=0
+        self.recovered=False
+        self.manual=manual
+        self.stored=False
+        self.groups=0
+        self.types=[t for t,enabled in (("装备",settings.gear),("饰品",settings.jewels)) if enabled]
+        self.blocked=False
+        self.need_store=manual and settings.store
+        self.index=0
+        self.mark=None
+        self.loaded=None
+        self.result=None
+        self.exhausted=False
+        self.resume_boxes=False
+        self.last_box=None
+        self.dropdown=None
+        self.wake_at=0.0
+        self.rounds=0
+        self.boss_active=False
+        self.key_checks=0
+        self.map_scrolls=0
+        self.entry_failed=False
+        self.saw_open=False
+        self.opened=self.deposits=self.fused=0
+        self.estimated=self.orange_opens=self.returned=self.boss_entries=0
+        self.next_probe=0.
+        self.wake_reason=""
+        self.store_before=None
+        self.store_changes=0
+        self.skipped=set()
+        self.retry_at={}
+        self.unclear=0
+        self.warning=None
+        self.clock=0.
+
+    def skip(self,task,reason):
+        self.skipped.add(task)
+        self.pending=None
+        self.waits=0
+        if task in ("蓝","浅","橙"):
+            self.retry_at[task]=self.clock+15
+        self.warning=reason+(" · 暂缓 15 秒" if task in self.retry_at else " · 本轮跳过")
+        self.wait(self.warning)
+        if task=="仓库":
+            self.need_store=False
+            self.store_before=None
+        elif task=="魔方":
+            self.finish()
+            if self.manual:
+                self.halt(self.warning)
+        if self.manual and not self.halted and not self.types:
+            self.halt(self.warning)
+
+    def halt(self,reason):
+        self.halted=True
+        self.message=reason
+
+    def wait(self,reason):
+        self.message=reason
+
+    def sent(self,act,view):
+        if act.key=="reopen":
+            self.reopening=True
+            self.message="等待魔方重新打开"
+            return
+        self.saw_open=False
+        self.pending=act
+        self.waits=0
+        self.message="等待反馈 · "+act.label
+        if act.key=="scroll":
+            self.map_scrolls+=1
+            self.previous_stage=view.stage()
+        if act.key=="store":
+            self.deposits+=1
+            self.store_before=view.materials()
+        if act.key in ("fill","back"):
+            self.mark=view.filter_mark()
+        if act.key=="merge":
+            self.loaded=view.region()
+
+    def finish(self):
+        self.batch.finish_cleanup(self.blocked)
+        self.stored=False
+        self.groups=self.index=0
+        self.need_clean=False
+        self.resume_boxes=self.blocked
+        self.need_store=False
+        self.state="observe"
+        self.mark=None
+        self.loaded=None
+        self.result=None
+        self.blocked=False
+        if self.manual:
+            self.halt("本轮整理结束")
+
+    def next_type(self):
+        self.index+=1
+        self.state="clean"
+        self.result=self.loaded=self.mark=None
+        self.exhausted=False
+        if self.index>=len(self.types):
+            self.finish()
+
+    def verified(self,v):
+        a=self.pending
+        key=a.key
+        if key=="scroll":
+            stage=v.stage()
+            return stage is not None and (stage[0]!="scroll" or stage[2]-self.previous_stage[2]>10)
+        if key=="expand":
+            return v.find("panel") or v.find("entry")
+        if key in ("仓库","魔方","传送门"):
+            return v.find("panel",key)
+        if key=="tab":
+            return v.find("storage","材料页")
+        if key=="store":
+            if not v.find("storage","材料页"):
+                return False
+            self.stored=True
+            self.batch.stored=True
+            self.need_store=False
+            if material_changed(self.store_before,v.materials()):
+                self.store_changes+=1
+                self.store_feedback="材料堆叠数字已变化"
+            else:
+                self.store_feedback="未见材料数量变化，转移结果未知"
+            self.store_before=None
+            return True
+        if key=="source":
+            return v.value("source")=="仅背包"
+        if key=="menu":
+            if v.origin and v.option(a.data):
+                self.dropdown=a.data
+                return True
+            return False
+        if key=="select":
+            if v.origin and v.value("type")==a.data and not v.option(a.data):
+                self.dropdown=None
+                return True
+            return False
+        if key=="open":
+            if v.find("full"):
+                if self.boxes_only:
+                    self.halt("背包已满，单独开箱结束")
+                    return True
+                self.need_clean=True
+                if self.resume_boxes:
+                    self.halt("整理后仍无法开箱，请检查背包空间")
+                else:
+                    self.blocked=True
+                    self.need_store=self.settings.store
+                    self.state="clean"
+                return True
+            if v.find("animation"):
+                return False
+            name,old=a.data
+            if name=="满" and not self.saw_open:
+                if not v.value("toggle"):
+                    return False
+            box=next((i for i in v.items if i.kind=="chest" and i.label.startswith(name)),None)
+            # A single-open animation can be the only evidence on a saturated
+            # counter. For open-all require actual progress or disappearance.
+            if box and (box.value is None or (box.value>=old and (a.right or not self.saw_open))):
+                return False
+            if not box and (not v.value("toggle") or (not self.saw_open and self.waits<1)):
+                return False
+            self.batch.collect(old if a.right else 1,self.boss_active or name=="橙")
+            self.need_clean=self.batch.cleanup_due()
+            self.opened+=1
+            self.orange_opens+=int(name=="橙")
+            self.estimated+=max(0,old-(box.value if box else 0)) if a.right else 1
+            self.resume_boxes=False
+            self.last_box=name
+            return True
+        if not (v.fusion_mode() and v.value("source")=="仅背包" and
+                v.value("type")==a.data and similar(self.mark,v.filter_mark())):
+            return self.halt("合成条件发生变化，已停止")
+        if key=="back":
+            if v.value("cube")!=0:
+                return False
+            if self.state=="return":
+                self.returned+=1
+            if self.exhausted:
+                self.next_type()
+            else:
+                self.result=self.loaded=None
+                self.state="clean"
+            return True
+        if key=="fill":
+            if not v.value("cube"):
+                if self.waits>=3 and v.value("cube")==0:
+                    self.next_type()
+                    return True
+                return False
+            if v.value("cube")<9 and self.waits<2:
+                return False
+            self.loaded=v.region()
+            self.result=None
+            self.state="filled"
+            return True
+        if key=="merge":
+            if not v.center_only():
+                return False
+            self.fused+=1
+            self.groups+=1
+            self.result=v.region()
+            self.loaded=None
+            self.state="return"
+            return True
+        return False
+
+    def rest(self,now,reason=""):
+        self.rounds+=1
+        self.state="rest"
+        self.wake_at=now+600
+        self.next_probe=now+5
+        self.wake_reason=""
+        self.wait(f"第 {self.rounds} 回合结束 · {reason}10 分钟后继续")
+
+    def check_boss(self,v,now):
+        if not v.find("panel","传送门"):
+            if v.origin and v.value("cube")!=0:
+                return self.rest(now,"魔方非空 · ")
+            if v.find("entry","传送门入口"):
+                return self.enter(v,"传送门")
+            return self.rest(now,"未找到传送门 · ")
+        stage=v.stage()
+        if not stage:
+            if self.boss_active:
+                return self.wait("等待 3-10 地图可见")
+            return self.rest(now,"未确认折磨第三章 · ")
+        if stage[0]=="scroll":
+            if self.map_scrolls>=6:
+                return self.halt("向上滚动后仍未确认 3-10")
+            return v.scroll_map(stage)
+        self.map_scrolls=0
+        if stage[0]=="boss":
+            self.boss_active=True
+            self.key_checks=0
+            return self.wait("3-10 连刷中 · 优先领取橙色宝箱")
+        self.boss_active=False
+        if v.has_keys() and not self.entry_failed:
+            self.key_checks=0
+            return v.enter_boss(stage)
+        self.key_checks+=1
+        if self.key_checks<3 and not self.entry_failed:
+            return self.wait("3-9 · 复查钥匙数量")
+        reason=("未确认进入 3-10" if self.entry_failed else
+                "钥匙已耗尽" if getattr(v,"keys_empty",False) else "未确认可用钥匙")
+        return self.rest(now,reason+" · ")
+
+    def step(self,v,now=None):
+        self.warning=None
+        if self.halted:
+            return
+        if now is None:
+            now=time.monotonic()
+        self.clock=now
+        for name,deadline in list(self.retry_at.items()):
+            if now>=deadline:
+                self.skipped.discard(name)
+                del self.retry_at[name]
+        # Preserve the original pending action, never replay a merge after focus loss.
+        if self.reopening:
+            if not v.origin:
+                self.reopen_waits+=1
+                if self.reopen_waits>=6:
+                    return self.halt("未能重新打开魔方，保留当前物品")
+                return self.wait("等待魔方重新打开")
+            self.reopening=False
+            self.reopen_waits=0
+        if not v.origin and (self.state in ("filled","return") or
+                             (self.pending and self.pending.key in ("fill","merge","back"))):
+            entry=v.find("entry","魔方入口")
+            if entry:
+                return v.action("reopen","重新打开魔方并核对原操作",entry)
+            return self.halt("魔方面板丢失，找不到入口")
+        if (v.origin and v.value("cube") is None and not self.dropdown
+                and ((self.pending and self.pending.key in ("fill","merge","back"))
+                     or (not self.pending and self.state in ("clean","filled","return")
+                         and not self.need_store and self.index<len(self.types)))):
+            self.grid_waits+=1
+            label=v.find("cube")
+            detail=label.label if label else "自动填充区域被遮挡"
+            if self.grid_waits>=8:
+                if not self.pending and self.state=="clean" and self.mark is None and not self.manual:
+                    self.grid_waits=0
+                    return self.skip("魔方","魔方识别超时 · "+detail)
+                return self.halt("魔方识别超时 · "+detail)
+            return self.wait(f"等待魔方画面稳定 · {detail} ({self.grid_waits}/8)")
+        self.grid_waits=0
+        if self.pending and self.pending.key=="boss":
+            stage=v.stage()
+            if stage and stage[0]=="boss":
+                self.boss_active=True
+                self.boss_entries+=1
+                self.pending=None
+                self.waits=0
+            else:
+                self.waits+=1
+                if self.waits<10:
+                    return self.wait("等待进入 3-10")
+                self.entry_failed=True
+                self.pending=None
+                return self.wait("未确认进入 3-10，本轮不重复点击")
+        if self.pending:
+            if not self.verified(v):
+                if self.halted:
+                    return
+                self.waits+=1
+                if self.waits >= (10 if self.pending.key=="merge" else 4):
+                    key=self.pending.key
+                    if key=="open" and self.pending.data[0]!="满" and v.value("toggle"):
+                        return self.skip(self.pending.data[0],self.pending.label+"结果未确认")
+                    if key in ("仓库","tab","store"):
+                        return self.skip("仓库",self.pending.label+"结果未确认")
+                    if key=="魔方":
+                        return self.skip("魔方","魔方未打开")
+                    if key in ("传送门","scroll") and not self.boss_active:
+                        self.pending=None
+                        return self.rest(now,"未确认"+("地图移动" if key=="scroll" else "传送门打开")+" · ")
+                    return self.halt("未确认操作结果 · "+self.pending.label+"，不会重复点击")
+                return self.wait("等待反馈 · "+self.pending.label)
+            done=self.store_feedback if self.pending.key=="store" else self.pending.label
+            self.pending=None
+            if self.halted:
+                return
+            return self.wait("已检查 · "+done)
+
+        if self.state=="rest":
+            if now<self.wake_at:
+                return self.wait("回合结束 · 休息中")
+            self.state="observe"
+            self.need_clean=True
+            self.batch=Round()
+            self.skipped.clear()
+            self.retry_at.clear()
+            self.unclear=0
+            self.recovered=False
+            self.key_checks=0
+            self.map_scrolls=0
+            self.entry_failed=False
+            self.resume_boxes=False
+        if self.settings.boss and not self.manual:
+            stage=v.stage()
+            if stage and stage[0]!="scroll":
+                self.boss_active=stage[0]=="boss"
+            # Between groups the grid is empty. Collect new boss loot without
+            # disturbing a loaded cube or interrupting a pending operation.
+            if (self.state=="clean" and self.boss_active and not self.dropdown
+                    and not self.need_store and not v.find("full") and not v.find("animation")
+                    and v.value("cube")==0 and v.value("toggle")):
+                orange=next((i for i in v.items if i.kind=="chest" and i.label.startswith("橙")
+                             and "橙" not in self.skipped and i.value and i.score>=.87),None)
+                if orange:
+                    return self.open_box(orange)
+        if self.state=="observe":
+            if self.manual:
+                self.state="clean"
+            elif v.find("animation"):
+                return self.wait("等待开箱动画结束")
+            elif v.find("full"):
+                if self.boxes_only:
+                    return self.halt("背包已满，单独开箱结束")
+                if self.resume_boxes:
+                    if v.value("toggle"):
+                        return v.action("open","整理后尝试单开",v.find("full"),data=("满",1))
+                    return self.wait("等待战斗区可见")
+                self.blocked=True
+                self.need_store=self.settings.store
+                self.state="clean"
+            else:
+                self.resume_boxes=False
+                boxes=[i for i in v.items if i.kind=="chest" and i.label[0] not in self.skipped]
+                targets=[i for i in boxes if i.value and i.score>=.87]
+                if targets:
+                    b=max(targets,key=lambda i:(self.settings.boss and i.label.startswith("橙"),
+                                                 i.value,i.label[0]!=self.last_box))
+                    return self.open_box(b)
+                if not v.value("toggle"):
+                    return self.wait("等待战斗区和宝箱清晰可见")
+                uncertain=[i for i in boxes if i.value!=0]
+                if uncertain:
+                    self.unclear+=1
+                    if self.unclear<3:
+                        return self.wait("复查宝箱数量")
+                    self.unclear=0
+                    return self.skip(uncertain[0].label[0],uncertain[0].label+"识别不清")
+                self.unclear=0
+                if self.boxes_only:
+                    return self.halt("单独开箱结束"+(" · 部分宝箱跳过" if self.skipped else ""))
+                if self.boss_active:
+                    return self.check_boss(v,now)
+                self.need_store=(self.settings.store and "仓库" not in self.skipped and not self.batch.stored and
+                                 bool(v.find("panel","仓库") or v.find("entry","仓库入口")
+                                      or (not v.find("panel") and not v.find("entry") and not self.settings.boss)))
+                if self.need_store or (self.need_clean and self.types and "魔方" not in self.skipped):
+                    self.state="clean"
+                elif self.settings.boss:
+                    return self.check_boss(v,now)
+                else:
+                    return self.rest(now)
+
+        if not v.find("panel") and not v.find("entry"):
+            toggle=v.find("toggle")
+            if toggle and toggle.value:
+                self.missing+=1
+                if self.missing>=2:
+                    return v.action("expand","展开菜单",toggle)
+                return self.wait("复核菜单是否收起")
+            return self.halt("找不到战斗区和菜单")
+        self.missing=0
+        if self.need_store and not self.stored and "仓库" not in self.skipped:
+            return self.deposit(v)
+        if self.index>=len(self.types) or "魔方" in self.skipped:
+            if self.blocked and not self.stored:
+                return self.halt("背包已满，未启用整理")
+            return self.finish()
+        if not v.origin:
+            if self.state in ("filled","return"):
+                return self.halt("填充后魔方面板丢失")
+            return self.enter(v,"魔方")
+        if not v.fusion_mode():
+            return self.halt("请将魔方功能切换到合成")
+        typ=self.types[self.index]
+        if self.dropdown:
+            return v.option(self.dropdown) or self.halt("类型菜单已变化")
+        n=v.value("cube")
+        if n is None:
+            return self.halt("无法确认九宫格")
+        if v.value("source")!="仅背包":
+            if self.state=="clean" and n==0 and v.value("source")=="背包 + 仓库":
+                return v.action("source","切换为仅背包",v.find("source"))
+            return self.halt("来源未确认是仅背包")
+        if self.state=="return":
+            if (not v.center_only() or not similar(self.result,v.region()) or
+                    not similar(self.mark,v.filter_mark()) or v.value("type")!=typ):
+                return self.halt("成品或来源发生变化，未点击回包")
+            return v.back(typ,"成品放回背包") or self.halt("找不到成品左箭头")
+        if self.state=="filled":
+            if (not similar(self.loaded,v.region()) or not similar(self.mark,v.filter_mark())
+                    or v.value("type")!=typ):
+                return self.halt("填充内容或过滤设置变化")
+            if v.ready():
+                return v.action("merge","合成"+typ,v.find("cube"),data=typ)
+            if n==9:
+                return self.halt("合成按钮未就绪")
+            self.exhausted=True
+            return v.back(typ,"不足 9 件，退回剩余物品") or self.halt("找不到退回左箭头")
+        if n==1 and v.center_only() and v.value("type")==typ and self.mark is None:
+            return v.back(typ,"退回中心格物品") or self.halt("中心格有物品，未找到左箭头")
+        if n:
+            # Never merge pre-existing inputs. Return them first and start
+            # a fresh fill with verified backpack-only provenance.
+            if (not self.recovered and self.state=="clean"
+                    and self.mark is None and v.value("type")==typ):
+                back=v.back(typ,"退回上次残留物品，重新填充")
+                if back:
+                    self.recovered=True
+                    return back
+                return self.halt("魔方内已有物品，未找到退回左箭头")
+            return self.halt("魔方内已有物品，无法验证来源")
+        if v.value("type")!=typ:
+            if not v.value("type"):
+                return self.halt("未知填充类型")
+            return v.cube_action("menu","展开类型菜单",324,583,typ)
+        if self.mark is not None and not similar(self.mark,v.filter_mark()):
+            return self.halt("等级过滤发生变化")
+        self.state="clean"
+        return v.cube_action("fill","自动填充"+typ,209,583,typ)
+
+    def open_box(self,b):
+        x,y,w,h=b.box
+        right=self.settings.all_at_once
+        return Action("open",("全开" if right else "单开")+b.label[:4],
+                      (x+w//2,y+h//3),right,(b.label[0],b.value))
+
+    def deposit(self,v):
+        if not v.find("panel") and not v.find("entry"):
+            toggle=v.find("toggle")
+            if toggle and toggle.value:
+                self.missing+=1
+                if self.missing>=2:
+                    return v.action("expand","展开菜单",toggle)
+                return self.wait("复核菜单是否收起")
+            return self.halt("未找到游戏面板和菜单")
+        self.missing=0
+        panel=v.find("panel","仓库")
+        if not panel:
+            return self.enter(v,"仓库")
+        if not v.find("storage","材料页"):
+            x,y=v.xy(panel)
+            return Action("tab","选择材料页",(round((x-192)*v.scale),round((y+110)*v.scale)))
+        button=v.find("storage","仓库 < 背包")
+        if not button:
+            return self.skip("仓库","存入按钮未确认")
+        return v.action("store","存入背包材料",button)
+
+    def enter(self,v,name):
+        entry=v.find("entry",name+"入口")
+        if not entry:
+            if name in ("仓库","魔方"):
+                return self.skip(name,"未找到"+name+"入口")
+            return self.halt("未找到"+name+"入口")
+        return v.action(name,"打开"+name,entry)
