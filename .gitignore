@@ -12,3 +12,6 @@ venv/
 .env.*
 !.env.example
 .pytest_cache/
+*.sqlite*
+*.db
+*.db-*
