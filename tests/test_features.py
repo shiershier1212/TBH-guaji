@@ -23,6 +23,57 @@ class NewFeatures(TestCase):
     def chest(self,n,color="蓝"):
         return with_items(self.v,Finding("chest",color+"色宝箱",(10,10,68,70),1,n))
 
+    def test_map_failure_keeps_opening_and_storing(self):
+        e=Engine(Settings(plague=True,store=True,interval=5))
+        e.halt("污染度识别超时")
+        self.assertTrue(e.guard_loot(e.message))
+        a=e.step(self.chest(1,"瘟"),1)
+        self.assertEqual((a.key,a.right),("open",True))
+        e.sent(a,self.v)
+        e.step(self.v,2)
+        e.step(self.v,3)
+        self.assertEqual(e.opened,1)
+        self.assertEqual(e.step(self.v,4).key,"store")
+        self.assertEqual(e.loot_guard,"map")
+
+    def test_cube_failure_never_repeats_merge(self):
+        e=Engine(Settings(gear=True,boss=True))
+        e.state="filled"
+        e.pending=Mock(key="merge")
+        e.halt("无法确认合成")
+        self.assertTrue(e.guard_loot(e.message))
+        self.assertEqual(app.running_mode(e),"仅开箱中")
+        full=with_items(self.v,Finding("full","满",(0,0,1,1),1))
+        for v in (self.v,full,self.chest(None)):
+            self.assertIsNone(e.step(v))
+        for color in "浅蓝橙瘟":
+            a=e.step(self.chest(2,color))
+            self.assertEqual((a.key,a.right,a.data),("open",True,(color,2)))
+            e.sent(a,self.v)
+            e.step(full)
+            self.assertFalse(e.halted)
+        self.assertEqual(e.fused,0)
+
+    def test_guard_excludes_manual_stop_and_shortcuts(self):
+        for kwargs in (dict(once=True),dict(manual=True),dict(boxes_only=True)):
+            self.assertFalse(Engine(**kwargs).guard_loot("操作失败"))
+        self.assertFalse(Engine().guard_loot("F8 已停止"))
+
+    def test_exhausted_retries_do_not_end_continuous_session(self):
+        s=app.Session(Settings(plague=True,store=False))
+        s.waiting=False
+        m=Mock(session=s,epoch=1,live=True,frames=0,planned=None,factor=1,prefs=app.Preferences(retry_limit=0))
+        m.retry_capture.side_effect=lambda reason:app.Monitor.retry_capture(m,reason)
+        m.debug.get.return_value=False
+        task=Mock()
+        info=dict(raw=self.v.raw,mode="测试",stamp="06:24:04",window=(1,0,0,800,900))
+        task.result.return_value=(app.SimpleNamespace(info=info),self.v.items)
+        with patch.object(s,"process",side_effect=lambda *_:s.engine.halt("污染度识别超时")),patch.object(app,"save_error"):
+            app.Monitor.poll(m,1,task)
+        m.fault.assert_not_called()
+        m.root.after.assert_called_with(2000,m.request,1)
+        self.assertEqual(s.engine.step(self.chest(1),1).key,"open")
+
     def test_wake(self):
         cfg=Settings(smart=True)
         self.assertFalse(wake_reason(self.chest(7),cfg))
@@ -38,7 +89,7 @@ class NewFeatures(TestCase):
     def test_foreground_probe_never_sends_input(self):
         monitor=Mock(epoch=1,live=True,frames=1,factor=1)
         monitor.debug.get.return_value=False
-        monitor.session=app.Session(Settings(smart=True))
+        monitor.session=app.Session(Settings(smart=True,quiet=True))
         engine=monitor.session.engine
         engine.rest(0)
         v=self.chest(9)
@@ -49,7 +100,7 @@ class NewFeatures(TestCase):
             front.return_value=20
             app.Monitor.poll(monitor,1,task)
             self.assertEqual(engine.wake_at,600)
-            front.return_value=22
+            monitor.session.quiet=None
             app.Monitor.poll(monitor,1,task)
             self.assertEqual(engine.wake_at,8)
             self.assertIsNone(engine.pending)
@@ -100,14 +151,30 @@ class NewFeatures(TestCase):
             finally:
                 db.db.close()
 
+    def market_html(self,results,query="a&b",appid=3678970):
+        page={"eResult":1,"start":0,"total_count":len(results),"results":results}
+        entry={"queryKey":["market_search",{"appid":appid,"strQuery":query}],
+               "state":{"data":{"pages":[page]}}}
+        payload={"renderContext":{"queryData":json.dumps({"queries":[entry]})}}
+        return ('<script type="application/json" id="valve-ssr-data">'+json.dumps(payload)+'</script>').encode()
+
+    def test_market_scope(self):
+        from tbh.market import parse_page
+        page=self.market_html([]).decode()
+        self.assertEqual(parse_page(page,"a&b"),[])
+        for invalid in ("<html>Error</html>",self.market_html([],appid=123).decode(),
+                        self.market_html([],query="").decode()):
+            with self.assertRaises(ValueError):
+                parse_page(invalid,"a&b")
+
     def test_prices(self):
-        data={"success":True,"results":[{"asset_description":{"appid":3678970},
-              "hash_name":"Test/1","name":"测试","sell_price_text":"$1.00","sell_listings":4}]}
+        data={"eResult":1,"results":[{"asset_description":{"appid":3678970,"name":"测试"},
+              "strHash":"Test/1","strMinSellSubtotal":"HK$1.00","cSellOrders":4}]}
         market=Market()
-        with patch("tbh.market.urlopen",return_value=BytesIO(json.dumps(data).encode())) as request:
+        with patch("tbh.market.urlopen",return_value=BytesIO(self.market_html(data["results"]))) as request:
             rows,_=market.search("a&b")
-            self.assertIn("query=a%26b",request.call_args.args[0].full_url)
-            self.assertEqual(rows,[("测试","$1.00","4",link(item="Test/1"))])
+            self.assertIn("q=a%26b",request.call_args.args[0].full_url)
+            self.assertEqual(rows,[("测试","HK$1.00","4",link(item="Test/1"))])
             self.assertIn("Test%2F1",rows[0][3])
             self.assertIn("缓存",market.search("a&b")[1])
             request.assert_called_once()

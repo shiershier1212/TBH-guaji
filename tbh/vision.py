@@ -107,6 +107,9 @@ def detect_scale(frame, hint=1.0):
         factor = percent/100
         needle = cv.resize(icon, None, fx=factor, fy=factor)
         score, _ = best(corner, needle)
+        if score<.80:
+            hover=cv.resize(template("菜单悬停"),None,fx=factor,fy=factor)
+            score=max(score,best(corner,hover)[0])
         if score > .96:
             return factor
         scores.append((score, factor))
@@ -121,16 +124,17 @@ def material_changed(before, after):
     if before is None or after is None or before.shape != after.shape:
         return False
     delta = cv.absdiff(before, after)
+    # Scrolling shifts the stack labels vertically, but columns stay aligned.
+    if np.mean(delta > 35) >= .02:
+        return False
+    strokes = ((before > 205) != (after > 205)) & (delta > 55)
     mask = np.zeros_like(delta, dtype=bool)
-    changed = False
-    for y in range(0, 384, 96):
-        for x in range(0, 400, 80):
-            roi = np.s_[y+42:y+65, x+14:x+66]
-            mask[roi] = True
-            # White outlined digits on the bottom right of each item.
-            strokes = (before[roi] > 205) != (after[roi] > 205)
-            changed |= np.count_nonzero(strokes & (delta[roi] > 55)) >= 12
-    return bool(changed and np.mean(delta[~mask] > 35) < .004)
+    for x in range(0, 400, 80):
+        column=strokes[:,x+14:x+66]
+        for y in np.flatnonzero(column.any(axis=1)):
+            if np.count_nonzero(column[y:y+23]) >= 12:
+                mask[y:y+23,x+14:x+66]=True
+    return bool(mask.any() and np.mean(delta[~mask] > 35) < .004)
 
 
 def analyze(img, scale=1.0, *, fast=False):
@@ -158,23 +162,38 @@ def analyze(img, scale=1.0, *, fast=False):
     left, top = max(0, W-260), max(0, H-320)
     context = False
     score, (u,v) = best(g[top:,left:],toggle)
+    if score<.88:
+        # The Tab tooltip covers the top of the icon. Locate the combined image.
+        score,(u,v)=best(g[top:,left:],template("菜单悬停"))
+        u+=73
+        v+=21
+        if left+u+tw>W or top+v+th>H:
+            score=0
     if score >= .88:
         x, y = left+u, top+v
         context = W >= 850 and H >= 750 and x > .7*W and y > .6*H
         add("toggle","菜单开关",x,y,tw,th,score,context)
 
-    # Re-locate the menu on each frame. Never reuse positions from old pixels.
+    # The modal blocks input even when menu icons remain visible behind it.
+    notice=template("服务器维护")
+    nh,nw=notice.shape
+    if H>=nh and W>=nw:
+        score,(u,v)=best(cv.pyrDown(g),cv.pyrDown(notice))
+        if score>=.65:
+            # Refine at native resolution to handle odd pixel offsets.
+            left,top=max(0,2*u-4),max(0,2*v-4)
+            score,(dx,dy)=best(g[top:2*v+nh+4,left:2*u+nw+4],notice)
+            if score>=.76:
+                add("maintenance","服务器维护",left+dx,top+dy,nw,nh,score)
+                return results
+
+    # Only battle effects follow the toggle. Panels and entries move independently.
     local = fast and context and x>=1800 and y>=1200
     anchor_x,anchor_y=(x,y) if local else (0,0)
-    def locate(t,kind):
+    def locate_battle(t):
         if not local:
             return best(g,t)
-        if kind=="panel":
-            left,top,right,bottom=anchor_x-1870,anchor_y-1140,W,anchor_y-970
-        elif kind=="entry":
-            left,top,right,bottom=anchor_x-1300,anchor_y-435,anchor_x-480,anchor_y-174
-        else:
-            left,top,right,bottom=anchor_x-1050,anchor_y-210,W,anchor_y+80
+        left,top,right,bottom=anchor_x-1050,anchor_y-210,W,anchor_y+80
         left,top=max(0,left),max(0,top)
         score,(u,v)=best(g[top:bottom,left:right],t)
         return score,(left+u,top+v)
@@ -186,7 +205,7 @@ def analyze(img, scale=1.0, *, fast=False):
         ("魔方", "魔方-装备空槽", (255, 26, 372, 79)),
     ]:
         x1, y1, x2, y2 = roi
-        score, (x, y) = locate(template(key)[y1:y2, x1:x2],"panel")
+        score, (x, y) = best(g,template(key)[y1:y2, x1:x2])
         if score < .84:
             continue
         add("panel", name, x, y, x2-x1, y2-y1, score)
@@ -254,7 +273,7 @@ def analyze(img, scale=1.0, *, fast=False):
 
     for name in ("仓库入口", "魔方入口", "传送门入口"):
         t = template(name)
-        score, (x,y) = locate(t,"entry")
+        score,(x,y)=best(g,t)
         if score >= .85:
             add("entry", name, x,y,t.shape[1],t.shape[0],score)
 
@@ -269,17 +288,23 @@ def analyze(img, scale=1.0, *, fast=False):
             add("full", "INVEN FULL · 检查背包", x+fx,y+fy,83,41,score)
             m[max(0,y-40):y+41, max(0,x-82):x+83] = -1
 
-    score,(x,y) = locate(template("宝箱-点击后")[1:47,28:88],"battle")
+    score,(x,y) = locate_battle(template("宝箱-点击后")[1:47,28:88])
     if score >= .86:
         add("animation","开箱特效 · 数量未知",x,y,60,46,score)
     for key, name, dx, dy in [
         ("宝箱-橙色","橙",3,50), ("宝箱-蓝色","蓝",4,53),
-        ("宝箱-浅色","浅",1,52), ("宝箱-浅色备用","浅",2,49)
+        ("宝箱-浅色","浅",1,52), ("宝箱-浅色备用","浅",2,49),
+        ("宝箱-瘟疫","瘟疫",4,51), ("宝箱-资源","资源",4,51)
     ]:
         t = template(key)[7:49,28:86]
-        score, (x,y) = locate(t,"battle")
+        score, (x,y) = locate_battle(t)
         if score < .84:
             continue
+        if name=="资源":
+            # The in-battle progress HUD repeats this icon without a chest card.
+            card=g[max(0,y-10):y+76,max(0,x-32):x+93]
+            if best(card,template(key)[3:79,4:116])[0]<.78:
+                continue
         if any(i.kind in ("animation","full") and abs(i.box[0]/scale-x)<65
                and abs(i.box[1]/scale-y)<46 for i in results):
             continue
@@ -293,7 +318,8 @@ def analyze(img, scale=1.0, *, fast=False):
                 else:
                     cells.append(1 if patch.mean()<112 else 0 if patch.mean()>155 else None)
         count = None if None in cells else sum(cells)
-        add("chest", name+"色宝箱 · "+("数量未知" if count is None else f"{count} 件"),
+        label = name+("宝箱" if name in ("瘟疫","资源") else "色宝箱")
+        add("chest", label+" · "+("数量未知" if count is None else f"{count} 件"),
             x,y,68,70,score,count)
     if local and (not any(i.kind=="entry" for i in results)
                   or not any(i.kind=="panel" for i in results)):
@@ -302,6 +328,8 @@ def analyze(img, scale=1.0, *, fast=False):
 
 
 def advice(items,expected=BAG_ONLY):
+    if any(i.kind=="maintenance" for i in items):
+        return "服务器维护 · 暂不可挂机"
     actual = next((i.value for i in items if i.kind=="source"),None)
     if actual is not None and actual not in (BAG_ONLY,BAG_STORE):
         return "停止合成 · 未识别魔方来源按钮"

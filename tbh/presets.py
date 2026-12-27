@@ -19,13 +19,15 @@ def parse_options(options):
     values=options.copy()
     # Old files could disable right-click. Never carry that choice forward.
     legacy=values.pop("all_at_once",True)
+    limit=values.setdefault("plague_threshold",-1)
     minutes=values.setdefault("interval",10)
-    for key in ("materials","reliquaries","relics","plague","use_warehouse"):
+    for key in ("materials","reliquaries","relics","plague","use_warehouse","sanctuary"):
         values.setdefault(key,False)
     if (type(legacy) is not bool or values.keys()!=asdict(Settings()).keys()
             or type(minutes) is not int or not 1<=minutes<=1440
-            or any(type(v) is not bool for k,v in values.items() if k!="interval")):
-        raise ValueError("方案内容无效，请检查开关及回合间隔")
+            or type(limit) is not int or not -1<=limit<=499
+            or any(type(v) is not bool for k,v in values.items() if k not in ("interval","plague_threshold"))):
+        raise ValueError("方案内容无效，请检查开关、污染度及回合间隔")
     return Settings(**values)
 
 

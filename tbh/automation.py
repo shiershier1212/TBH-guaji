@@ -5,7 +5,8 @@ import numpy as np
 import time
 from .vision import template, best, material_changed, FILL_TYPES, BAG_ONLY, BAG_STORE
 from .scheduler import Round
-from .plague import read_map, chapter, farm_target
+from . import sanctuary
+from .plague import read_map, chapter, farm_target, pollution
 
 
 @dataclass(frozen=True)
@@ -22,6 +23,8 @@ class Settings:
     relics: bool = False
     plague: bool = False
     use_warehouse: bool = False
+    sanctuary: bool = False
+    plague_threshold: int = -1
 
     @property
     def source(self):
@@ -144,14 +147,23 @@ class View:
         roi=self.g[max(0,y-135):y+150,max(0,x-800):max(0,x-450)]
         ref=template("战斗区首领钥匙")
         score,(a,b)=best(roi,ref[31:50,46:87])
-        if score<.91 or a<46 or b<31:
+        if a<46 or b<31:
             return False
+        if score<.91:
+            # Combat effects change the translucent background behind "3-10".
+            # Require near-identical bright glyphs and a clear inline cost below.
+            actual=roi[b:b+19,a:a+41]>205
+            expected=ref[31:50,46:87]>205
+            if score<.78 or (actual & expected).sum()<.90*(actual | expected).sum():
+                return False
         patch=roi[b-31:b+119,a-46:a+84]
         if patch.shape!=ref.shape:
             return False
         # With fewer than 100 keys the cost stays on the same line.
         # Anchor on /1 and inspect the numerator only, never the cost.
         inline,(dx,dy)=best(patch[115:139,66:101],template("key-cost-inline"))
+        if score<.91 and inline<.94:
+            return False
         if inline>=.84:
             end,top=66+dx,115+dy
             row=patch[top:top+16]
@@ -195,25 +207,35 @@ class View:
         if best(area[90:241,:285],ref[98:232,185:446])[0]<.90:
             return None
         nodes=area[365:540,99:276]
-        if best(nodes,ref[386:516,300:426])[0]>.87:
-            return "farm",x,y
+        score,(mx,my)=best(nodes,ref[386:516,300:426])
+        if score>.87:
+            # The chapter tabs stay fixed while the level markers move.
+            return "farm",x,y,(x+274+mx+9,y+365+my+21)
         if (best(nodes,template("首领战地图")[5:145,21:150])[0]>.87 or
                 best(nodes,template("首领战返回悬停"))[0]>.88):
             return "boss",x,y
         # 3-7 and 3-6 move up together when the top of the map is hidden.
-        score,(dx,dy)=best(area[342:690,13:250],ref[587:671,226:405])
-        if score>.88 and 342+dy<582:
-            # The map only accepts wheel input over a level marker.
-            return "scroll",x+188+dx+25,y+342+dy+65
+        # Either marker may be obscured by hover or the chapter banner.
+        markers=[]
+        for cx,cy in ((251,652),(315,700),(312,602)):
+            tile=ref[cy-20:cy+21,cx-21:cx+96]
+            score,(dx,dy)=best(area[345:745,13:260],tile)
+            if score>.90 and abs(188+dx+21-cx)<=6 and 365+dy<cy-5:
+                markers.append((x+188+dx+21,y+365+dy,cy))
+        if markers:
+            _,py,cy=markers[0]
+            return "scroll",markers,py-y-cy
 
-    def scroll_map(self,stage):
-        _,x,y=stage
-        return Action("scroll","向上滚动查找 3-10",
-                      (round(x*self.scale),round(y*self.scale)))
+    def scroll_map(self,stage,attempt=1,target="3-9"):
+        markers=stage[1]
+        x,y,_=markers[(attempt-1)%len(markers)]
+        ticks=max(1,min(4,(-stage[2]+59)//60))
+        return Action("scroll",f"向上滚动 {ticks} 格查找 {target}（{attempt}/6）",
+                      (round(x*self.scale),round(y*self.scale)),data=ticks)
 
     def enter_boss(self,stage):
-        _,x,y=stage
-        return Action("boss","进入折磨 3-10",(round((x+309)*self.scale),round((y+407)*self.scale)))
+        x,y=stage[3]
+        return Action("boss","进入折磨 3-10",(round(x*self.scale),round(y*self.scale)))
 
     def ready(self):
         button=self.find("cube")
@@ -235,7 +257,6 @@ class Engine:
         self.pending=None
         self.waits=0
         self.halted=False
-        self.retry_view=False
         self.message="等待游戏画面"
         self.need_clean=True
         self.batch=Round()
@@ -246,7 +267,12 @@ class Engine:
         self.manual=manual
         self.stored=False
         self.groups=0
-        self.types=settings.fill_types
+        self.sanctuary_active=settings.sanctuary and not (manual or once or boxes_only)
+        self.sanctuary_phase="ready"
+        self.key_scrolls=0
+        self.sanctuary_since=0.
+        self.sanctuary_box_at=None
+        self.types=[] if self.sanctuary_active else settings.fill_types
         self.blocked=False
         self.need_store=manual and settings.store
         self.index=0
@@ -265,13 +291,15 @@ class Engine:
         self.entry_failed=False
         self.saw_open=False
         self.opened=self.deposits=self.fused=0
+        self.stored_at_open=0
         self.estimated=self.orange_opens=self.returned=self.boss_entries=0
         self.recoveries=self.plague_done=0
         for key, *_ in FILL_TYPES:
             setattr(self,key+"_groups",0)
+        self.map_target="3-9"
         self.plague_phase="idle"
-        self.plague_start=self.plague_sent_at=0
-        self.plague_waits=self.empty_reads=0
+        self.plague_sent_at=0
+        self.plague_waits=self.inactive_reads=0
         self.plague_note=""
         self.plague_cleared=False
         self.next_probe=0.
@@ -283,12 +311,45 @@ class Engine:
         self.unclear=0
         self.warning=None
         self.clock=0.
+        self.loot_guard=""
+        self.map_retry_at=0.
+
+    def guard_loot(self,reason):
+        """After normal retries, retire the failed operation, never replay it."""
+        if self.manual or self.once or self.boxes_only or reason in ("F8 已停止","游戏窗口已更换"):
+            return False
+        key=self.pending.key if self.pending else None
+        map_failure=(not self.sanctuary_active and self.state in ("observe","rest") and not self.loot_guard
+                     and not self.reopening and not self.dropdown and not self.blocked
+                     and not self.resume_boxes and (self.settings.boss or self.settings.plague)
+                     and key in (None,"传送门","plague_tab","chapter","farm","scroll","focus_map","boss")
+                     and "魔方" not in reason)
+        self.loot_guard="map" if map_failure else "only"
+        self.map_retry_at=self.clock+self.settings.interval*60
+        self.pending=None
+        self.waits=self.grid_waits=0
+        self.reopening=self.halted=self.boss_active=False
+        self.warning=None
+        self.state="observe"
+        self.message="持续开箱 · "+reason
+        return True
+
+    def watch_boxes(self,v):
+        if not v.value("toggle") or v.find("animation"):
+            return self.wait("持续开箱 · 等待战斗区清晰可见")
+        if v.find("full"):
+            return self.wait("背包已满 · 腾出空间后自动继续开箱")
+        targets=[i for i in v.items if i.kind=="chest" and i.value and i.score>=.87
+                 and i.label[0] not in self.skipped]
+        if targets:
+            return self.open_box(max(targets,key=lambda i:i.value))
+        return self.wait("持续开箱 · 等待宝箱掉落")
 
     def skip(self,task,reason):
         self.skipped.add(task)
         self.pending=None
         self.waits=0
-        if task in ("蓝","浅","橙"):
+        if task in ("蓝","浅","橙","瘟","资"):
             self.retry_at[task]=self.clock+15
         self.warning=reason+(" · 暂缓 15 秒" if task in self.retry_at else " · 本轮跳过")
         self.wait(self.warning)
@@ -303,7 +364,6 @@ class Engine:
             self.halt(self.warning)
 
     def missing_view(self,reason):
-        self.retry_view=True
         self.halt(reason)
 
     def halt(self,reason):
@@ -314,9 +374,19 @@ class Engine:
         self.message=reason
 
     def sent(self,act,view):
+        if act.key in ("key_tab","key_scroll","sanctuary_enter"):
+            if act.key=="key_scroll":
+                self.key_scrolls+=1
+            elif act.key=="sanctuary_enter":
+                self.sanctuary_phase="battle"
+                self.sanctuary_box_at=None
+                self.key_scrolls=0
+            else:
+                self.key_scrolls=0
+            self.sanctuary_since=self.clock
+            return self.wait(act.label)
         if act.key=="plague_enter":
             self.plague_phase="entering"
-            self.plague_start=read_map(view).width
             self.plague_sent_at=self.clock
             self.message="已点击瘟疫之地，等待战斗确认"
             return
@@ -365,6 +435,9 @@ class Engine:
     def verified(self,v):
         a=self.pending
         key=a.key
+        if key=="dungeon_tab":
+            found=sanctuary.portal(v)
+            return bool(found and found[0] in ("node","hover"))
         if key=="plague_tab":
             if read_map(v):
                 self.plague_phase="check"
@@ -373,16 +446,19 @@ class Engine:
         if key=="chapter":
             if not chapter(v):
                 return False
-            self.plague_phase="idle" if a.data=="idle" else "return"
+            self.plague_phase="return" if a.data=="cleared" else "done"
             self.plague_cleared=a.data=="cleared"
             self.plague_waits=0
             return True
         if key=="farm":
             stage=v.stage()
             return bool(stage and stage[0]=="farm")
-        if key=="scroll":
+        if key in ("focus_map","scroll"):
             stage=v.stage()
-            return stage is not None and (stage[0]!="scroll" or stage[2]-self.previous_stage[2]>10)
+            if stage is None and self.plague_phase=="return" and self.plague_cleared:
+                origin=chapter(v)
+                return bool(origin and farm_target(v,origin))
+            return stage is not None and (key=="focus_map" or stage[0]!="scroll" or stage[2]-self.previous_stage[2]>10)
         if key=="expand":
             return v.find("panel") or v.find("entry")
         if key in ("仓库","魔方","传送门"):
@@ -392,15 +468,24 @@ class Engine:
         if key=="store":
             if not v.find("storage","材料页"):
                 return False
+            changed=material_changed(self.store_before,v.materials())
+            if self.sanctuary_active and not changed and self.waits<2:
+                return False
             self.stored=True
             self.batch.stored=True
+            self.stored_at_open=self.opened
             self.need_store=False
-            if material_changed(self.store_before,v.materials()):
+            if changed:
                 self.store_changes+=1
                 self.store_feedback="材料堆叠数字已变化"
             else:
                 self.store_feedback="未见材料数量变化，转移结果未知"
             self.store_before=None
+            if self.sanctuary_active and self.sanctuary_phase=="store":
+                self.sanctuary_phase="ready"
+                self.sanctuary_box_at=None
+                self.stored=False
+                self.rounds+=1
             return True
         if key=="source":
             return (v.fusion_mode() and v.value("cube")==0 and
@@ -417,6 +502,9 @@ class Engine:
             return False
         if key=="open":
             if v.find("full"):
+                if self.loot_guard=="only":
+                    self.message="背包已满 · 腾出空间后自动继续开箱"
+                    return True
                 if self.boxes_only:
                     self.halt("背包已满，单独开箱结束")
                     return True
@@ -438,6 +526,8 @@ class Engine:
             # Animation alone does not confirm a right-click collected loot.
             if box and (box.value is None or box.value>=old):
                 return False
+            if self.sanctuary_active and name=="资" and box is not None and box.value:
+                return False
             if not box and (not v.value("toggle") or (not self.saw_open and self.waits<1)):
                 return False
             self.batch.collect(old,self.boss_active or name=="橙")
@@ -447,6 +537,9 @@ class Engine:
             self.estimated+=max(0,old-(box.value if box else 0))
             self.resume_boxes=False
             self.last_box=name
+            if self.sanctuary_active and not self.loot_guard:
+                self.sanctuary_phase="store"
+                self.sanctuary_box_at=None
             return True
         # Clearing pre-existing items is not a merge or a product claim.
         # Re-evaluate the current source and fill type only after all slots empty.
@@ -493,6 +586,7 @@ class Engine:
             self.fused+=1
             self.groups+=1
             self.result=v.region()
+            self.result_changes=0
             self.loaded=None
             self.state="return"
             return True
@@ -506,8 +600,60 @@ class Engine:
         self.key_probe=not reason or "钥匙已耗尽" in reason
         self.wait(f"第 {self.rounds} 回合结束 · {reason}{self.settings.interval} 分钟后继续")
 
+    def run_sanctuary(self,v,now):
+        def action(key,label,point):
+            return Action(key,label,tuple(round(n*v.scale) for n in point))
+
+        phase=self.sanctuary_phase
+        if phase=="store" or v.find("full"):
+            if "仓库" in self.skipped:
+                return self.halt("存材料未确认，暂停资源圣所入场")
+            if phase!="store":
+                if now<self.sanctuary_since+5:
+                    return self.wait("背包已满，等待材料入库")
+                self.sanctuary_since=now
+            return self.deposit(v)
+        if not v.value("toggle") or v.find("animation"):
+            self.sanctuary_box_at=None
+            return self.wait("资源圣所 · 等待战斗区清晰可见")
+        box=next((i for i in v.items if i.kind=="chest" and i.label.startswith("资源宝箱")),None)
+        if box:
+            if self.sanctuary_box_at is None:
+                self.sanctuary_box_at=now
+            if now-self.sanctuary_box_at<5:
+                return self.wait("资源圣所 · 战后等待 5 秒再开箱")
+            if not box.value or box.score<.87 or "资" in self.skipped:
+                return self.wait("复核资源宝箱，暂不进入下一场")
+            return self.open_box(box)
+        self.sanctuary_box_at=None
+        if phase=="battle":
+            return self.wait("资源圣所 · 等待战斗结束和资源宝箱，不重复入场")
+        check,target=sanctuary.warehouse(v)
+        if check=="open":
+            return self.enter(v,"仓库")
+        if check in ("bag","souls","scroll"):
+            if now-self.sanctuary_since<1 and self.sanctuary_since:
+                return self.wait("等待仓库画面稳定")
+            if check=="scroll":
+                if self.key_scrolls>=5:
+                    return self.wait("未找到天界钥匙，请检查仓库列表")
+                return action("key_scroll","下滚查找天界钥匙",target)
+            return action("key_tab","选择仓库背包" if check=="bag" else "打开灵魂石页",target)
+        if check!="available":
+            return self.wait("资源圣所 · 天界第二格未见钥匙数量" if check=="empty"
+                             else "资源圣所 · 仓库钥匙未确认，暂停入场")
+        if not v.find("panel","传送门"):
+            return self.enter(v,"传送门")
+        found=sanctuary.portal(v)
+        if not found:
+            return self.wait("等待确认地下城和资源圣所入口")
+        kind,point=found
+        if kind=="tab":
+            return action("dungeon_tab","打开紫色地下城标签",point)
+        return action("sanctuary_enter","进入右侧资源圣所",point)
+
+
     def check_plague(self,v,now):
-        # Once entry has been sent, a lower reading is progress, never an exit signal.
         def click(key,label,point,data=None):
             return Action(key,label,tuple(round(n*v.scale) for n in point),data=data)
 
@@ -518,10 +664,20 @@ class Engine:
                 return self.enter(v,"传送门")
             return self.wait_plague("等待传送门入口")
         stage=v.stage()
-        if stage and stage[0]=="scroll":
+        if self.plague_phase in ("idle","check") and not (stage and stage[0]=="boss"):
+            origin=chapter(v)
+            if origin:
+                x,y=origin
+                ref=template("传送门-折磨-第3章")
+                score,(dx,dy)=best(v.g[y+170:y+230,x+395:x+510],ref[179:222,403:500])
+                if score<.88:
+                    return self.rest(now,"未确认瘟疫标签 · ")
+                return click("plague_tab","打开瘟疫之地",(x+395+dx+48,y+170+dy+21))
+        if stage and stage[0]=="scroll" and self.plague_phase in ("return","active","entering"):
             if self.map_scrolls>=6:
                 return self.halt("未能定位 3-9")
-            return v.scroll_map(stage)
+            self.map_target="3-9"
+            return v.scroll_map(stage,self.map_scrolls+1,self.map_target)
         if stage and stage[0]=="boss":
             if self.plague_phase=="idle" and self.settings.boss:
                 return self.check_boss(v,now)
@@ -533,12 +689,6 @@ class Engine:
                 self.plague_phase="done"
                 self.map_scrolls=0
                 return self.wait("已确认返回 3-9"+(" · "+self.plague_note if self.plague_note else ""))
-            if self.plague_phase=="idle":
-                _,x,y=stage
-                ref=template("传送门-折磨-第3章")
-                if best(v.g[y+170:y+230,x+395:x+510],ref[179:222,403:500])[0]<.88:
-                    return self.rest(now,"未确认瘟疫标签 · ")
-                return click("plague_tab","查看瘟疫之地污染度",(x+451,y+202))
         info=read_map(v)
         if self.plague_phase=="return":
             origin=chapter(v)
@@ -548,36 +698,40 @@ class Engine:
                     return click("farm","瘟疫结束，返回 3-9",target)
             return self.wait_plague("等待确认 3-9 或可返回的关卡")
         if not info:
-            return self.wait_plague("等待瘟疫地图或 3-9 可见")
-        if self.plague_phase=="idle" and not info.flag:
-            # Starting with this tab open does not establish the current stage.
-            return self.chapter_tab(v,info,"核对当前关卡","idle")
-        if self.plague_phase in ("entering","active") or info.flag:
-            if info.level=="empty":
-                self.empty_reads+=1
-                if self.empty_reads<2:
-                    return self.wait("复核污染度是否耗尽")
-                self.plague_note="污染度已耗尽"
-                return self.chapter_tab(v,info,"污染度耗尽，核对 3-9","cleared")
-            self.empty_reads=0
-            if info.level=="unknown":
-                return self.wait_plague("战斗中未确认污染度，不切换关卡")
-            if info.flag or info.width<self.plague_start:
-                self.plague_phase="active"
-            if self.plague_phase=="entering":
-                if now-self.plague_sent_at>=60:
-                    return self.halt("未确认进入瘟疫之地，不重复点击")
-                return self.wait("等待瘟疫战斗标记或污染度下降")
-            self.plague_waits=0
-            return self.wait("瘟疫之地战斗中 · 等待污染度耗尽")
-        if not info.intensity20:
+            self.inactive_reads=0
+            return self.wait_plague("等待确认瘟疫地图")
+        if info.flag:
+            self.plague_phase="active"
+            self.inactive_reads=self.plague_waits=0
+            return self.wait("瘟疫之地战斗中 · 等待战斗结束")
+        if self.plague_phase=="active":
+            if not info.node:
+                self.inactive_reads=0
+                return self.wait_plague("等待确认瘟疫战斗标记")
+            self.inactive_reads+=1
+            if self.inactive_reads<2:
+                return self.wait("复核瘟疫战斗是否结束")
+            self.plague_note="瘟疫战斗已结束"
+            return self.chapter_tab(v,info,"瘟疫结束，核对 3-9","cleared")
+        if self.plague_phase=="entering":
+            if now-self.plague_sent_at<60:
+                return self.wait("等待瘟疫战斗标记，不重复入场")
+            self.plague_note="未确认进入瘟疫之地，本轮跳过"
+        elif not info.intensity20:
             self.plague_note="未确认瘟疫强度 20，本轮跳过"
-        elif info.level=="ready" and info.node:
-            return click("plague_enter","污染度 ≥450，进入折磨瘟疫之地",(info.x+316,info.y+536))
-        elif info.level in ("low","empty"):
-            self.plague_note="污染度不足 450"
+        elif info.node:
+            limit=self.settings.plague_threshold
+            value=pollution(v,info) if limit>=0 else None
+            if limit<0 or (value is not None and value>limit):
+                label="进入折磨瘟疫之地" if limit<0 else f"污染度 {value} > {limit}，进入瘟疫之地"
+                return click("plague_enter",label,(info.x+316,info.y+536))
+            self.plague_note=("污染度读数不清，本轮跳过" if value is None
+                              else f"污染度 {value} 未高于 {limit}，本轮跳过")
         else:
-            self.plague_note="未确认污染度或入口，本轮跳过"
+            self.plague_note="未确认瘟疫入口，本轮跳过"
+        if not self.settings.boss:
+            self.plague_phase="done"
+            return self.rest(now,self.plague_note+" · ")
         return self.chapter_tab(v,info,self.plague_note,"skip")
 
     def chapter_tab(self,v,info,label,reason):
@@ -594,6 +748,9 @@ class Engine:
         return self.wait(message)
 
     def check_boss(self,v,now):
+        if not self.settings.boss:
+            self.boss_active=False
+            return self.rest(now,"首领连刷已关闭 · ")
         if not v.find("panel","传送门"):
             if v.origin and v.value("cube")!=0:
                 return self.rest(now,"魔方非空 · ")
@@ -608,7 +765,8 @@ class Engine:
         if stage[0]=="scroll":
             if self.map_scrolls>=6:
                 return self.halt("向上滚动后仍未确认 3-10")
-            return v.scroll_map(stage)
+            self.map_target="3-10"
+            return v.scroll_map(stage,self.map_scrolls+1,self.map_target)
         self.map_scrolls=0
         if stage[0]=="boss":
             self.boss_active=True
@@ -695,12 +853,33 @@ class Engine:
                         return self.skip("仓库",self.pending.label+"结果未确认")
                     if key=="魔方":
                         return self.skip("魔方","魔方未打开")
+                    if key=="scroll":
+                        # A stationary map is safe to retry only after locating a marker
+                        # again. The session rechecks this same decision before input.
+                        stage=v.stage()
+                        if stage and stage[0]=="scroll":
+                            if self.map_scrolls>=6:
+                                return self.halt(f"已上滚 6 次，地图仍未显示 {self.map_target}，请检查传送门")
+                            self.pending=None
+                            self.waits=0
+                            if self.map_scrolls in (1,3):
+                                # Restore wheel focus on blank parchment, away from level buttons.
+                                x,y=v.xy(v.find("panel","传送门"))
+                                return Action("focus_map","滚动未生效，聚焦地图空白处",
+                                              (round((x-74)*v.scale),round((y+530)*v.scale)))
+                            return v.scroll_map(stage,self.map_scrolls+1,self.map_target)
                     if (key in ("传送门","scroll") and not self.boss_active
                             and self.plague_phase in ("idle","done")):
                         self.pending=None
                         return self.rest(now,"未确认"+("地图移动" if key=="scroll" else "传送门打开")+" · ")
                     return self.halt("未确认操作结果 · "+self.pending.label+"，不会重复点击")
                 return self.wait("等待反馈 · "+self.pending.label)
+            if self.pending.key=="focus_map":
+                self.pending=None
+                stage=v.stage()
+                if stage and stage[0]=="scroll":
+                    return v.scroll_map(stage,self.map_scrolls+1,self.map_target)
+                return self.wait("已重新定位地图")
             done=self.store_feedback if self.pending.key=="store" else self.pending.label
             self.pending=None
             if self.halted:
@@ -720,11 +899,30 @@ class Engine:
             self.map_scrolls=0
             self.entry_failed=False
             self.plague_phase="idle"
-            self.plague_waits=self.empty_reads=0
+            self.plague_waits=self.inactive_reads=0
             self.plague_cleared=False
             self.plague_note=""
             self.resume_boxes=False
-        if self.settings.boss and not (self.manual or self.once):
+        if self.loot_guard=="only":
+            if self.sanctuary_active:
+                box=next((i for i in v.items if i.kind=="chest" and i.label.startswith("资源宝箱")),None)
+                if box and self.sanctuary_box_at is None:
+                    self.sanctuary_box_at=now
+                if not box:
+                    self.sanctuary_box_at=None
+                elif now-self.sanctuary_box_at<5:
+                    return self.wait("等待资源箱解锁")
+            return self.watch_boxes(v)
+        if self.loot_guard=="map" and self.state=="observe" and now>=self.map_retry_at:
+            self.loot_guard=""
+            self.plague_phase="idle"
+            self.plague_waits=self.inactive_reads=self.map_scrolls=self.key_checks=0
+            self.plague_cleared=False
+            self.plague_note=""
+            self.entry_failed=False
+        if self.sanctuary_active:
+            return self.run_sanctuary(v,now)
+        if not self.loot_guard and self.settings.boss and not (self.manual or self.once):
             stage=v.stage()
             if stage and stage[0]!="scroll":
                 self.boss_active=stage[0]=="boss"
@@ -772,16 +970,23 @@ class Engine:
                 self.unclear=0
                 if self.boxes_only:
                     return self.halt("单独开箱结束"+(" · 部分宝箱跳过" if self.skipped else ""))
-                if self.boss_active and self.plague_phase in ("idle","done"):
+                fresh_loot=self.opened>self.stored_at_open
+                can_store=self.settings.store and "仓库" not in self.skipped
+                fighting=self.boss_active and self.plague_phase in ("idle","done")
+                if fighting and not (fresh_loot and can_store):
                     return self.check_boss(v,now)
-                self.need_store=(self.settings.store and "仓库" not in self.skipped and not self.batch.stored and
-                                 bool(v.find("panel","仓库") or v.find("entry","仓库入口")
-                                      or (not v.find("panel") and not v.find("entry") and (self.once or not (self.settings.boss or self.settings.plague)))))
-                if self.need_store or (self.need_clean and self.types and "魔方" not in self.skipped):
+                self.need_store=can_store and (fresh_loot or (not self.batch.stored and
+                    bool(v.find("panel","仓库") or v.find("entry","仓库入口")
+                         or (not v.find("panel") and not v.find("entry") and (self.once or not (self.settings.boss or self.settings.plague))))))
+                if self.need_store and (not self.need_clean or fighting):
+                    self.state="deposit_only"
+                elif self.need_store or (self.need_clean and self.types and "魔方" not in self.skipped):
                     self.state="clean"
                 elif self.once:
                     self.rounds+=1
                     return self.halt("本轮整理结束"+(" · 部分任务跳过" if self.skipped else ""))
+                elif self.loot_guard=="map":
+                    return self.wait("持续开箱 · 等待下一轮重试地图")
                 elif self.settings.plague and self.plague_phase!="done":
                     return self.check_plague(v,now)
                 elif self.settings.boss:
@@ -800,6 +1005,11 @@ class Engine:
         self.missing=0
         if self.need_store and not self.stored and "仓库" not in self.skipped:
             return self.deposit(v)
+        if self.state=="deposit_only":
+            # Preserve the count toward nine items and any deferred boss cleanup.
+            self.stored=False
+            self.state="observe"
+            return
         if self.index>=len(self.types) or "魔方" in self.skipped:
             if self.blocked and not self.stored:
                 return self.halt("背包已满，未启用整理")
@@ -830,9 +1040,23 @@ class Engine:
                 return v.action("source","切换为"+expected,v.find("source"),data=expected)
             return self.halt(f"当前来源为{actual}，目标为{expected}，未切换或合成")
         if self.state=="return":
-            if (not v.center_only() or not similar(self.result,v.region()) or
-                    not similar(self.mark,v.filter_mark()) or v.value("type")!=typ):
-                return self.halt("成品或来源发生变化，未点击回包")
+            if not v.center_only():
+                return self.halt("成品不再是中心单件，未点击回包")
+            if v.value("type")!=typ:
+                return self.halt("填充类型发生变化，未点击回包")
+            if not similar(self.mark,v.filter_mark()):
+                return self.halt("等级过滤发生变化，未点击回包")
+            # The first center-only frame can still contain the fusion effect.
+            # Only returning to the bag is allowed while checking the result.
+            current=v.region()
+            if current is None:
+                return self.halt("成品区域不完整，未点击回包")
+            if not similar(self.result,current):
+                if self.result_changes>=6:
+                    return self.halt("成品画面持续变化，未点击回包")
+                self.result=current
+                self.result_changes+=1
+                return self.wait("等待合成特效结束，复核中心成品")
             return v.back(typ,"成品放回背包") or self.halt("找不到成品左箭头")
         if self.state=="filled":
             if (not similar(self.loaded,v.region()) or not similar(self.mark,v.filter_mark())

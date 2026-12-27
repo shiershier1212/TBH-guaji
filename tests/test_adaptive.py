@@ -90,10 +90,13 @@ class AdaptiveTests(unittest.TestCase):
         v=with_items(replay("第三章下半段"),self.marker)
         e=Engine(Settings(boss=True))
         e.sent(e.step(v),v)
-        for _ in range(4):
-            e.step(v)
-        self.assertEqual(e.state,"rest")
-        self.assertIn("未确认地图移动",e.message)
+        for _ in range(3):
+            self.assertIsNone(e.step(v))
+            self.assertEqual(e.pending.key,"scroll")
+        retry=e.step(v)
+        self.assertEqual(retry.key,"focus_map")
+        self.assertEqual(e.rounds,0)
+        self.assertFalse(e.boss_active)
 
     @patch("tbh.app.controls.click")
     @patch("tbh.app.controls.ensure_front")

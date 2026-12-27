@@ -4,6 +4,7 @@ import sqlite3
 import webbrowser
 import customtkinter as ui
 from .market import Market,link
+from . import valuation
 from .vision import FILL_TYPES
 
 BG="#101115"
@@ -35,7 +36,10 @@ def duration(seconds):
 
 
 class Pages:
-    def __init__(self,root,history):
+    def __init__(self,root,history,capture=None):
+        self.capture=capture
+        self.reader=ThreadPoolExecutor(max_workers=1)
+        self.pricing=ThreadPoolExecutor(max_workers=1)
         self.root=root
         self.history=history
         self.windows={}
@@ -56,6 +60,8 @@ class Pages:
         label(w,name,21,"white",True).pack(anchor="w",padx=24,pady=(20,12))
         if name=="收益统计":
             self.stats(w)
+        elif name=="自动估价":
+            self.auto_prices(w)
         else:
             self.prices(w)
         w.after(150,w.lift)
@@ -118,12 +124,99 @@ class Pages:
         scope.set("今日")
         draw("今日")
 
+    def auto_prices(self,w):
+        bar=ui.CTkFrame(w,fg_color="transparent")
+        bar.pack(fill="x",padx=24)
+        total=label(bar,"等待仓库画面",18,GREEN,True)
+        total.pack(side="left")
+        button(bar,"手动查价 ↗",lambda:self.open("Steam 查价")).pack(side="right")
+        note=label(w,"打开游戏仓库的「装饰材料」，滚动列表可自动更新当前画面。")
+        note.pack(anchor="w",padx=24,pady=10)
+        table=ui.CTkScrollableFrame(w,fg_color=PANEL)
+        table.pack(fill="both",expand=True,padx=24)
+        table.columnconfigure(1,weight=1)
+        source=label(w,"正在获取 TBHIndex 最低挂售价…",12,GOLD)
+        source.pack(anchor="w",padx=24,pady=(8,0))
+        label(w,"仅统计当前可见且名称、数量、价格都能确认的格子。美元挂牌价未扣手续费，点击物品名可核对 Steam。",12,
+              wraplength=620,justify="left").pack(anchor="w",padx=24,pady=(0,12))
+        book={}
+        previous=None
+        def draw(rows,error=""):
+            nonlocal previous
+            state=(rows,error)
+            if state==previous:
+                return
+            previous=state
+            for child in table.winfo_children():
+                child.destroy()
+            if not rows:
+                total.configure(text="等待仓库画面" if rows is None else "尚未识别到材料")
+                label(table,error or "请将「装饰材料」标题和物品数量完整显示在游戏窗口内。").grid(padx=12,pady=24)
+                return
+            for j,title in enumerate(("品质","装饰材料","数量","单价 $","小计 $","报价时间")):
+                label(table,title).grid(row=0,column=j,padx=9,pady=5,sticky="w")
+            cents=matched=0
+            for i,(grade,name,key,count) in enumerate(rows,1):
+                price,stamp=book.get(key,(None,"—"))
+                amount=None
+                if price and count:
+                    amount=price*count
+                    cents+=amount
+                    matched+=1
+                fields=(grade,name if key else name+" · 未匹配",str(count or "未知"),
+                        f"{price/100:.2f}" if price else "—",f"{amount/100:.2f}" if amount else "—",stamp)
+                for j,value in enumerate(fields):
+                    cell=label(table,value,13,GREEN if j==4 and amount else "white" if j==1 else MUTED)
+                    cell.grid(row=i,column=j,sticky="w",padx=9,pady=2)
+                    if j==1 and key:
+                        cell.configure(cursor="hand2")
+                        cell.bind("<Button-1>",lambda e,k=key:webbrowser.open(link(item=k)))
+            total.configure(text=(f"当前画面  US$ {cents/100:,.2f}" if matched else "暂无可计价材料")
+                            +f"    ·    已计入 {matched} / {len(rows)} 格")
+
+        def refresh():
+            job=self.pricing.submit(valuation.quotes,self.history.path.parent)
+            def finish():
+                nonlocal book,previous
+                if not job.done():
+                    w.after(150,finish)
+                    return
+                try:
+                    book,status=job.result()
+                    source.configure(text=f"TBHIndex  ·  最低挂售价  ·  {status}  ·  报价时间为本地时间")
+                except Exception as exc:
+                    book={}
+                    source.configure(text=f"{exc}，1 分钟后重试")
+                previous=None
+                w.after(300000 if book else 60000,refresh)
+            finish()
+
+        def watch():
+            if w.state()=="iconic":
+                w.after(1000,watch)
+                return
+            job=self.reader.submit(lambda:valuation.scan(self.capture()))
+            def finish():
+                if not job.done():
+                    w.after(100,finish)
+                    return
+                try:
+                    rows=job.result()
+                except Exception as exc:
+                    draw(None,str(exc)[:65])
+                else:
+                    draw(rows)
+                w.after(1200,watch)
+            finish()
+        refresh()
+        watch()
+
     def prices(self,w):
         bar=ui.CTkFrame(w,fg_color="transparent")
         bar.pack(fill="x",padx=24)
-        query=ui.CTkEntry(bar,placeholder_text="输入物品名称，留空查询热门物品",height=34,font=(FONT,14))
+        query=ui.CTkEntry(bar,placeholder_text="输入市场名称，如 Soulstone，留空查热门",height=34,font=(FONT,14))
         query.pack(side="left",fill="x",expand=True)
-        status=label(w,"仅查询 TaskbarHero 公开挂牌价，币种以 Steam 返回的标记为准。")
+        status=label(w,"输入英文物品名或直接查询热门。起价按 Steam 返回的币种显示，不换算。")
         status.pack(anchor="w",padx=24,pady=10)
         rows=ui.CTkScrollableFrame(w,fg_color=PANEL)
         rows.pack(fill="both",expand=True,padx=24,pady=(0,12))
@@ -132,7 +225,7 @@ class Pages:
         def paint(items):
             for child in rows.winfo_children():
                 child.destroy()
-            for i,title in enumerate(["市场物品","最低挂牌价","在售数量",""]):
+            for i,title in enumerate(["市场物品","市场起价","在售数量",""]):
                 label(rows,title).grid(row=0,column=i,padx=12,pady=6,sticky="w")
             for i,(name,price,count,url) in enumerate(items,1):
                 label(rows,name,14,"white",wraplength=286,justify="left").grid(row=i,column=0,padx=12,sticky="w")
@@ -158,7 +251,7 @@ class Pages:
                 try:
                     items,stamp=future.result()
                     paint(items)
-                    status.configure(text=(f"显示 {len(items)} 条" if items else "未找到物品，可尝试英文名称")+"    ·    "+stamp)
+                    status.configure(text=(f"显示 {len(items)} 条" if items else "未找到物品，请尝试英文名或清空关键词")+"    ·    "+stamp)
                 except Exception as exc:
                     status.configure(text=str(exc)[:90])
             done()

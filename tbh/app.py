@@ -25,6 +25,7 @@ import copy
 from collections import deque
 import win32api
 import win32gui
+import win32con
 from . import controls
 from .automation import Engine, Settings, View
 from concurrent.futures import ThreadPoolExecutor
@@ -39,7 +40,7 @@ OBSERVE_INTERVAL = 5.0
 log = logging.getLogger("monitor")
 DATA_DIR = Path(os.getenv("LOCALAPPDATA") or Path.home()) / "TBH-guaji"
 ERROR_DIR = DATA_DIR / "errors"
-VERSION="0.14.0"
+VERSION="0.15.3"
 SCALES=["自动"]+[f"{n}%" for n in SCALE_STEPS]
 
 
@@ -103,7 +104,7 @@ def save_error(reason, info, items, scale, state):
         log.exception("保存诊断记录失败")
 
 
-def target():
+def game_handle():
     import win32gui as win
     found = []
     def visit(h, _):
@@ -112,7 +113,12 @@ def target():
     win.EnumWindows(visit, None)
     if len(found)!=1:
         raise RuntimeError("需要一个已打开的 TaskBarHero 窗口")
-    h = found[0]
+    return found[0]
+
+
+def target():
+    import win32gui as win
+    h=game_handle()
     if win.IsIconic(h):
         raise controls.Inactive("游戏已最小化 · 等待恢复")
     x,y = win.ClientToScreen(h,(0,0))
@@ -120,6 +126,11 @@ def target():
     if min(w,height)<60:
         raise RuntimeError("游戏窗口过小")
     return h,x,y,w,height
+
+
+def price_frame():
+    hwnd,_,_,w,h=target()
+    return window_frame(hwnd,w,h)
 
 
 def window_frame(hwnd,w,h):
@@ -237,10 +248,27 @@ def opening_feedback(window,point,scale,original):
     return False
 
 
+def switch_game_window(hwnd):
+    ctypes.windll.user32.SwitchToThisWindow(ctypes.c_void_p(hwnd),True)
+
+
+def settings_from_flags(flags):
+    data={k:v.get() for k,v in flags.items()}
+    value=data.get("plague_threshold","")
+    data["plague_threshold"]=-1 if value=="" else int(value)
+    return Settings(**data)
+
+
 class Session:
     def __init__(self,settings,manual=False,boxes_only=False,*,once=False):
         self.engine=Engine(settings,manual,boxes_only,once=once)
         self.recovery=Recovery()
+        self.checkpoint=None
+        self.progress=False
+        self.retry_until=0
+        self.waiting_for_focus=False
+        self.focus_requested=None
+        self.focus_switched=False
         self.started_at=time.monotonic()
         self.quiet=controls.QuietInput() if settings.quiet and not (manual or boxes_only or once) else None
         self.scale=None
@@ -248,6 +276,7 @@ class Session:
         self.cursor=None
         self.waiting=True
         self.feedback=None
+        self.settle_until=0.
         self.skips=0
         self.pause_until=0.
         self.pause_length=0.
@@ -260,25 +289,39 @@ class Session:
         self.note=str(reason)
         self.pause_until=self.pause_length=0.
 
-    def park_pointer(self,v,*,map_action=False):
-        portal=v.find("panel","传送门") if map_action else None
-        if portal:
-            x,y,w,h=portal.box
-            idle=(x+w//2,y+h//2)
-        elif v.origin:
-            idle=v.cube_action("idle","",100,40).point
-        else:
-            return
-        controls.ensure_front(self.bound,target)
-        if self.pointer_ready():
-            dest=(self.bound[1]+idle[0],self.bound[2]+idle[1])
-            if win32gui.WindowFromPoint(dest)==self.bound[0]:
-                if self.quiet:
-                    self.quiet.check()
-                win32api.SetCursorPos(dest)
-                if self.quiet:
-                    self.quiet.own_input()
-                self.cursor=dest
+    def park_pointer(self,v):
+        """Move off the control without sending another click or moving over other apps."""
+        hwnd,left,top,width,height=self.bound
+        points=[]
+        for name in ("英雄","魔方","传送门","仓库"):
+            title=v.find("panel",name)
+            if title:
+                x,y,w,h=title.box
+                points.append((x+w//2,y+h//2))
+        toggle=v.find("toggle")
+        if toggle and toggle.value:
+            # Non-interactive ground under the battle, away from chests and map buttons.
+            x,y,w,h=toggle.box
+            points.extend((x+w//2-round(dx*v.scale),y+h//2+round(185*v.scale))
+                          for dx in (250,400))
+        for x,y in points:
+            if not (0<=x<width and 0<=y<height):
+                continue
+            dest=(left+x,top+y)
+            if dest==self.cursor or win32gui.WindowFromPoint(dest)!=hwnd:
+                continue
+            controls.ensure_front(self.bound,target)
+            if self.quiet:
+                self.quiet.check()
+            if not self.pointer_ready():
+                return False
+            win32api.SetCursorPos(dest)
+            self.cursor=dest
+            if self.quiet:
+                self.quiet.own_input()
+            self.settle_until=time.monotonic()+.30
+            return True
+        return False
 
     def pointer_ready(self,expected=None):
         pos=win32api.GetCursorPos()
@@ -320,8 +363,24 @@ class Session:
         self.waiting=False
         before=copy.deepcopy(e)
         v=View(pic.info["raw"],items,scale)
+        # A user may already have hovered the source before the session started.
+        source=v.find("source")
+        if source and source.value=="来源未知":
+            x,y,w,h=source.box
+            cx,cy=self.cursor
+            if (x<=cx-window[1]<x+w and y<=cy-window[2]<y+h):
+                if self.park_pointer(v):
+                    self.note="等待来源提示消失，重新识别"
+                    return
+                if self.pause_until:
+                    return
         planned_at=time.monotonic()
+        # Preserve pre-decision state, including any input awaiting verification.
+        self.checkpoint=before
         a=e.step(v,planned_at)
+        self.progress=(before.pending is not None and e.pending is None or
+                       e.rounds>before.rounds or e.returned>before.returned or
+                       e.message.startswith(("3-10 连刷中","瘟疫之地战斗中")))
         self.note=e.message
         if v.origin and e.grid_waits==2:
             self.park_pointer(v)
@@ -331,6 +390,7 @@ class Session:
 
     def commit(self,pic,items,scale,planned):
         a,previous,planned_at=planned
+        self.checkpoint=previous
         raw=pic.info["raw"]
         v=View(raw,items,scale)
         if pic.info["window"]!=self.bound or scale!=self.scale:
@@ -345,20 +405,12 @@ class Session:
         # Use fresh pixels with the original round clock.
         if copy.deepcopy(previous).step(v,planned_at)!=a:
             self.engine=previous
-            if a.key in ("open","boss","scroll","仓库","tab","store","魔方","传送门"):
+            if a.key in ("key_tab","key_scroll","sanctuary_enter","dungeon_tab","open","boss","scroll","focus_map","仓库","tab","store","魔方","传送门"):
                 self.note="画面变化，重新观察"
                 return
             return self.engine.halt("复核时画面发生变化，取消点击")
         try:
             self.cursor=controls.click(self.bound,a,raw,target,self.cursor,self.quiet)
-            self.engine.sent(a,v)
-            if a.key in ("plague_tab","chapter","plague_enter","farm"):
-                self.park_pointer(v,map_action=True)
-            if a.key=="select":
-                # Let the dropdown close before leaving auto-fill. Its tooltip
-                # can persist above the new cursor position and hide a row.
-                time.sleep(.20)
-                self.park_pointer(v)
         except controls.PointerMoved as moved:
             self.engine=previous
             self.pointer_ready(moved.expected)
@@ -370,11 +422,18 @@ class Session:
             self.skips+=1
             self.note="画面变化，重新观察"
             return
+        # From here the input has been sent. Never roll it back if parking is interrupted.
+        self.checkpoint=None
+        self.engine.sent(a,v)
         self.skips=0
         if a.key=="open":
             self.feedback=(self.bound,a.point,scale,raw)
         self.note=self.engine.message
-        log.info("%s %s %s","滚轮" if a.key=="scroll" else "点击",a.label,a.point)
+        log.info("%s %s %s",{"scroll":"滚轮","key_scroll":"滚轮"}.get(a.key,"点击"),a.label,a.point)
+        # Allow the dropdown to close and the game to process the button release.
+        # Keep the pointer over the level until the game consumes the wheel.
+        time.sleep({"scroll":.35,"key_scroll":.35,"key_tab":.20,"select":.20}.get(a.key,.05))
+        self.park_pointer(v)
 
 
 def shortcut_session(key,*,use_warehouse=False):
@@ -396,6 +455,28 @@ RED="#ff8587"
 FONT="Microsoft YaHei UI"
 
 
+def running_mode(engine):
+    if engine.loot_guard:
+        return "持续开箱 · 地图暂停" if engine.loot_guard=="map" else "仅开箱中"
+    if engine.sanctuary_active:
+        return "资源圣所"
+    if engine.boxes_only:
+        return "单独开箱中"
+    if engine.manual or engine.once:
+        return "单轮整理中"
+    if engine.plague_phase in ("entering","active","return","check"):
+        return "瘟疫之地"
+    return "3-10 连刷中" if engine.boss_active else "正在挂机"
+
+
+def waiting_mode(reason):
+    if "键鼠空闲" in reason or "手动操作" in reason:
+        return "等待键鼠空闲"
+    if "前台" in reason or "最小化" in reason:
+        return "等待游戏窗口"
+    return "已暂停"
+
+
 class Monitor:
     def __init__(self,root):
         self.root=root
@@ -409,7 +490,7 @@ class Monitor:
         root.configure(fg_color=BG)
         self.worker=ThreadPoolExecutor(max_workers=1)
         self.history=History(DATA_DIR)
-        self.pages=Pages(root,self.history)
+        self.pages=Pages(root,self.history,price_frame)
         self.support_path=DATA_DIR/"support.json"
         self.prefs=Preferences.load(self.support_path)
         self.release=None
@@ -432,7 +513,7 @@ class Monitor:
             preferred=None
         self.profile=tk.StringVar(value=self.presets.match(saved,preferred if isinstance(preferred,str) else None))
         self.scale=tk.StringVar(value=scale)
-        self.flags={key:(tk.IntVar if key=="interval" else tk.BooleanVar)(value=value)
+        self.flags={key:tk.StringVar(value="" if value==-1 else str(value)) if key=="plague_threshold" else (tk.IntVar if key=="interval" else tk.BooleanVar)(value=value)
                     for key,value in asdict(saved).items()}
         for var in [self.scale,*self.flags.values()]:
             var.trace_add("write",self.settings_changed)
@@ -463,7 +544,7 @@ class Monitor:
         self.icon=ImageTk.PhotoImage(logo)
         root.after(300,lambda:root.iconphoto(True,self.icon))
         label(head,"TBH 挂机助手",20,TEXT,True).pack(side="left",padx=(10,14))
-        label(head,"",12,ACCENT,True,"mode",fg_color="#232b2c",corner_radius=7,
+        label(head,"",14,ACCENT,True,"badge",fg_color="#232b2c",corner_radius=7,
               padx=10,pady=3).pack(side="left")
         button(head,"停止   F8",self.stop,96,34,"#39262b",RED,"#552e36").pack(side="right")
         button(head,"定时观察",lambda:self.start(None),94,34).pack(side="right",padx=10)
@@ -575,9 +656,19 @@ class Monitor:
         quiet.pack_propagate(False)
         switch(quiet,"quiet","低打扰")
         divider()
+        sanctuary=row()
+        switch(sanctuary,"sanctuary","资源圣所")
+        label(sanctuary,"独立连刷 · 每场开箱存材料，不合成",13,SOFT).pack(side="right")
         plague=row()
         switch(plague,"plague","瘟疫之地")
-        label(plague,"污染度 ≥450 进入，耗尽后回 3-9",13,SOFT).pack(side="right")
+        label(plague,"时进入 · 留空不限",13,SOFT).pack(side="right")
+        threshold=ui.CTkEntry(plague,width=62,height=28,justify="center",
+            textvariable=self.flags["plague_threshold"],validate="key",
+            validatecommand=(self.root.register(lambda s: not s or
+                (len(s)<=3 and s.isascii() and s.isdigit() and int(s)<=499)),"%P"))
+        threshold.pack(side="right",padx=6)
+        self.options.append(threshold)
+        label(plague,"污染度高于",13,TEXT).pack(side="right")
         boss=row()
         switch(boss,"boss","3-10 首领连刷")
         label(boss,"会用尽可用钥匙",13,"#ffb395").pack(side="right")
@@ -597,6 +688,18 @@ class Monitor:
             else:
                 self.go=btn
 
+        self.banner=frame(main)
+        self.banner.pack(fill="x",pady=(0,12))
+        self.rail=frame(self.banner,ACCENT,3,width=6,height=1)
+        self.rail.pack(side="left",fill="y",padx=(10,0),pady=12)
+        self.timer_box=frame(self.banner,"transparent")
+        label(self.timer_box,"下轮倒计时",12,SOFT,key="clock_title").pack(anchor="e")
+        label(self.timer_box,"--:--",25,GOLD,True,"timer").pack(anchor="e")
+        self.activity=frame(self.banner,"transparent")
+        self.activity.pack(side="left",padx=14,pady=11,fill="x",expand=True)
+        label(self.activity,"",23,ACCENT,True,"mode").pack(fill="x")
+        label(self.activity,"",14,TEXT,key="status",wraplength=345).pack(fill="x",pady=(3,0))
+        label(self.activity,"",12,SOFT,key="stamp").pack(fill="x",pady=(4,0))
         metrics=frame(main)
         metrics.pack(fill="x",pady=(0,12))
         for j,(k,title) in enumerate([("boxes","宝箱待领"),("storage","材料仓库"),("bag","魔方来源"),("grid","合成槽")]):
@@ -607,16 +710,6 @@ class Monitor:
             label(cell,"—",17,TEXT,True,k).pack(fill="x",pady=(2,0))
             if j:
                 frame(metrics,CARD,0,width=1,height=36).grid(row=0,column=j,sticky="w")
-        summary=frame(main)
-        summary.pack(fill="x",pady=(0,12))
-        timer=frame(summary)
-        timer.pack(side="right",padx=18,pady=12)
-        label(timer,"下回合倒计时",12,SOFT).pack(anchor="e")
-        label(timer,"--:--",24,GOLD,True,"timer").pack(anchor="e")
-        status=frame(summary)
-        status.pack(side="left",padx=18,pady=12,fill="x",expand=True)
-        label(status,"",12,SOFT,key="stamp").pack(fill="x")
-        label(status,"",15,ACCENT,True,"status",wraplength=360).pack(fill="x",pady=(4,0))
         stats=frame(main)
         stats.pack(fill="x",pady=(0,12))
         summary_stats=frame(stats,radius=0)
@@ -645,7 +738,7 @@ class Monitor:
             values=SCALES,
             fg_color=CARD,button_color=CARD,border_width=0,command=lambda _:self.start(self.current))
         self.dropdown.pack(side="right")
-        for page in ("Steam 查价","收益统计"):
+        for page in ("自动估价","收益统计"):
             button(tools,page,lambda p=page:self.pages.open(p),76,29).pack(side="right",padx=(0,6))
         for text,fn,width in [("›",lambda:self.step(1),25),("‹",lambda:self.step(-1),25),("回放",self.open,46)]:
             button(tools,text,fn,width,29).pack(side="right",padx=(0,5))
@@ -687,9 +780,34 @@ class Monitor:
                     self.report("设置仅本次生效，无法写入本机配置",RED)
             ui.CTkSwitch(body,text=text,variable=var,command=change,font=(FONT,13),
                          progress_color=ACCENT).pack(anchor="w",pady=4)
+        title("状态显示")
+        switch("status_strip","任务收至托盘时，在屏幕顶部显示状态和倒计时")
         title("故障恢复")
-        switch("recover","画面采集或菜单定位失败后，最多重新识别 3 次")
-        label(body,"依次等待 2、5、10 秒。合成结果不明时仍会停止。",12).pack(anchor="w")
+        switch("recover","任务报错后自动重试")
+        row=ui.CTkFrame(body,fg_color="transparent")
+        row.pack(anchor="w",fill="x",pady=4)
+        label(row,"最多重试").pack(side="left")
+        limit=tk.StringVar(master=w,value=str(self.prefs.retry_limit))
+        entry=ui.CTkEntry(row,width=82,height=30,textvariable=limit,font=(FONT,14))
+        entry.pack(side="left",padx=8)
+        label(row,"次").pack(side="left")
+        hint=label(row,"0 表示不重试",12)
+        hint.pack(side="left",padx=10)
+        def save_limit(*_):
+            value=limit.get().strip()
+            if not (value.isascii() and value.isdecimal() and len(value)<=4):
+                hint.configure(text=f"请输入 0–9999，当前 {self.prefs.retry_limit} 次",text_color=RED)
+                return
+            self.prefs.retry_limit=int(value)
+            try:
+                self.prefs.save(self.support_path)
+                hint.configure(text="已保存" if int(value) else "已保存 · 不重试",text_color=ACCENT)
+            except OSError:
+                hint.configure(text="仅本次生效",text_color=RED)
+        limit.trace_add("write",save_limit)
+        label(body,"首次等 2 秒，第二次等 5 秒，之后每次等 10 秒。已点击的操作只核对结果。",12,
+              wraplength=410,justify="left").pack(anchor="w")
+
         title("Windows 桌面通知")
         switch("notify","任务异常停止或连续三轮有宝箱却未能领取")
         switch("keys","3-10 钥匙已耗尽")
@@ -774,16 +892,33 @@ class Monitor:
 
     def retry_capture(self,reason):
         s=self.session
-        delay=s.recovery.retry() if self.prefs.recover else None
+        if reason=="F8 已停止" or not self.prefs.recover:
+            return False
+        limit=self.prefs.retry_limit
+        delay=s.recovery.retry(limit)
         if delay is None:
             return False
         if self.planned:
             s.engine=self.planned[1]
             self.planned=None
+        elif s.checkpoint is not None:
+            s.engine=s.checkpoint
+        s.checkpoint=None
+        s.engine.halted=False
+        # A restored checkpoint can be just one frame short of timeout.
+        # Give each configured retry a fresh observation window.
+        s.engine.plague_waits=0
+        s.engine.inactive_reads=0
+        s.engine.warning=None
         s.suspend(reason)
         self.history.update(s.engine,True)
-        self.show("mode","重新识别",GOLD)
-        self.report(f"{reason} · {delay//1000} 秒后重试 {s.recovery.attempts}/3",GOLD)
+        if s.engine.state=="rest":
+            s.engine.next_probe=0
+        s.retry_until=time.monotonic()+delay/1000
+        self.show("mode","等待重试",GOLD)
+        self.show("clock_title",f"重试 {s.recovery.attempts}/{limit}")
+        self.show("timer",f"{delay//1000} 秒")
+        self.report(f"重试 {s.recovery.attempts}/{limit} · {reason}",GOLD)
         self.root.after(delay,self.request,self.epoch)
         return True
 
@@ -823,7 +958,7 @@ class Monitor:
 
     def settings_changed(self,*_):
         if not self.loading:
-            cfg=Settings(**{k:v.get() for k,v in self.flags.items()})
+            cfg=settings_from_flags(self.flags)
             self.profile.set(self.presets.match(cfg,self.profile.get()))
             preferences(cfg,self.scale.get(),self.profile.get())
 
@@ -835,7 +970,7 @@ class Monitor:
         try:
             self.profile.set(name)
             for key,value in asdict(cfg).items():
-                self.flags[key].set(value)
+                self.flags[key].set("" if key=="plague_threshold" and value==-1 else value)
         finally:
             self.loading=False
         self.settings_changed()
@@ -866,7 +1001,7 @@ class Monitor:
         def run(action):
             if self.session:
                 return window.destroy()
-            cfg=Settings(**{k:v.get() for k,v in self.flags.items()})
+            cfg=settings_from_flags(self.flags)
             name=self.profile.get()
             try:
                 if action=="另存为":
@@ -952,9 +1087,21 @@ class Monitor:
         label=self.labels[k]
         if label.cget("text")!=text or (color and label.cget("text_color")!=color):
             label.configure(text=text,**({"text_color":color} if color else {}))
+            if k=="mode":
+                bg={ACCENT:"#16352f",RED:"#3a2029",GOLD:"#392e1c"}.get(color,"#1d2b40")
+                self.banner.configure(fg_color=bg)
+                self.rail.configure(fg_color=color)
+                badge="任务已开启" if self.session else "未挂机"
+                self.labels["badge"].configure(text=badge,text_color=color,fg_color=bg)
+                self.root.title(f"{text}  ·  TBH 挂机助手  {VERSION}")
+            if k=="timer":
+                if text=="--:--":
+                    self.timer_box.pack_forget()
+                elif not self.timer_box.winfo_manager():
+                    self.timer_box.pack(before=self.activity,side="right",padx=(0,16),pady=12)
 
     def report(self,text,color=ACCENT):
-        self.show("status",text,color)
+        self.show("status",text,TEXT if color!=RED else RED)
         if not self.events or self.events[0][1]!=text:
             self.events.appendleft((time.strftime("%H:%M:%S"),text))
             for i,(stamp,event) in enumerate(self.events):
@@ -962,11 +1109,52 @@ class Monitor:
                 self.show(f"event{i}",event[:36],color if i==0 else SOFT)
             log.info("%s",text)
 
+    def sync_status(self):
+        mode=self.labels["mode"].cget("text")
+        detail=self.labels["status"].cget("text")
+        color=self.labels["mode"].cget("text_color")
+        if self.session and self.session.retry_until:
+            self.show("clock_title",f"重试 {self.session.recovery.attempts}/{self.prefs.retry_limit}")
+            self.show("timer",f"{max(0,ceil(self.session.retry_until-time.monotonic()))} 秒")
+        timer=self.labels["timer"].cget("text")
+        if timer!="--:--":
+            detail=self.labels["clock_title"].cget("text")+"  "+timer
+            if mode=="等待下一轮" and self.session and self.session.engine.settings.smart:
+                detail+=" · 智能调度"
+        if self.tray.visible:
+            try:
+                self.tray.status(mode,detail,color,bool(self.session and self.prefs.status_strip))
+            except (win32gui.error,RuntimeError):
+                log.warning("状态提示不可用",exc_info=True)
+
+    def tray_action(self,action):
+        if action=="exit":
+            self.close()
+            return True
+        if action in ("show","settings"):
+            self.restore()
+            if action=="settings":
+                self.support()
+        elif action=="stop" and self.session:
+            self.stop()
+        elif action in ("start","once") and not self.session and not controls.stop_key():
+            self.arm(action=="once")
+        return False
+
     def watch(self):
+        if self.tray.request_menu:
+            try:
+                action=self.tray.popup(self.session is not None)
+            except win32gui.error:
+                log.exception("托盘菜单打开失败")
+            else:
+                if self.tray_action(action):
+                    return
         if self.tray.request_restore:
             self.restore()
-        if self.session and controls.stop_key():
-            self.stop("F8 已停止")
+        if self.session and (self.tray.request_stop or controls.stop_key()):
+            self.stop(self.tray.request_stop if isinstance(self.tray.request_stop,str) else "F8 已停止")
+        self.tray.request_stop=False
         if self.session:
             s=self.session
             report=s.recovery.report(time.monotonic()-s.started_at,s.engine)
@@ -990,13 +1178,15 @@ class Monitor:
                     self.activate(shortcut_session(key,use_warehouse=self.flags["use_warehouse"].get()))
             except (RuntimeError,win32gui.error) as err:
                 self.report(str(err),RED)
+        self.sync_status()
         self.root.after(50 if self.session else 100,self.watch)
 
     def close(self):
         self.finish_history()
         if hasattr(self.history,"db"):
             self.history.db.close()
-        self.pages.network.shutdown(wait=False,cancel_futures=True)
+        for pool in (self.pages.network,self.pages.reader,self.pages.pricing):
+            pool.shutdown(wait=False,cancel_futures=True)
         self.epoch+=1
         self.session=None
         self.tray.close()
@@ -1029,6 +1219,7 @@ class Monitor:
         self.session=self.planned=None
         self.update_panel()
         self.show("mode","已停止",RED)
+        self.show("stamp","停止时间    "+time.strftime("%H:%M:%S"))
         self.report(why,RED)
         for opt in self.options+[self.go,self.clean]:
             opt.configure(state="normal")
@@ -1040,18 +1231,13 @@ class Monitor:
             self.history.update(self.session.engine,finish=True)
 
     def arm(self,manual):
-        cfg=Settings(**{k:v.get() for k,v in self.flags.items()})
+        cfg=settings_from_flags(self.flags)
         if manual and not (cfg.store or cfg.fill_types):
             return self.activate(shortcut_session(1))
         self.activate(Session(cfg,once=manual))
 
     def activate(self,session):
-        log.info("启动 %s · %s · %s",VERSION,session.engine.settings,session.engine.types)
-        if not session.quiet:
-            try:
-                win32gui.SetForegroundWindow(target()[0])
-            except Exception as err:
-                log.warning("切换到游戏失败 %s",err)
+        log.info("启动 %s · %s · %s · %s",VERSION,running_mode(session.engine),session.engine.settings,session.engine.types)
         self.minimize()
         if self.tray.visible:
             self.start(None,session)
@@ -1077,7 +1263,10 @@ class Monitor:
             opt.configure(state="disabled" if session else "normal")
         self.dropdown.configure(state="disabled" if session else "readonly")
         self.picker.configure(state="disabled" if session else "readonly")
-        self.show("mode",("单独开箱" if session.engine.boxes_only else "开箱并整理" if session.engine.once else "单轮整理" if session.engine.manual else "自动挂机") if session else ("截图回放" if path else "仅观察"),GOLD if session else ACCENT)
+        if session:
+            self.show("mode","正在启动",GOLD)
+        else:
+            self.show("mode","截图回放" if path else "仅观察 · 未挂机","#91bcff")
         self.show("stamp",path.name if path else "连接游戏中")
         self.report(session.note if session else "正在识别画面…")
         if session:
@@ -1087,24 +1276,81 @@ class Monitor:
 
     def pause_input(self,reason):
         s=self.session
+        if s.checkpoint is not None:
+            s.engine=s.checkpoint
+            s.checkpoint=None
         if self.planned and (not s.engine.pending or self.planned[0].key=="reopen"):
             s.engine=self.planned[1]
         self.planned=None
         s.suspend(reason)
         self.history.update(s.engine,True)
-        self.show("mode","已暂停",GOLD)
+        self.show("timer","--:--")
+        self.show("mode",waiting_mode(s.note),GOLD)
         self.report(s.note,GOLD)
         self.root.after(500,self.request,self.epoch)
+
+    def rest_status(self):
+        self.show("clock_title","下轮倒计时")
+        self.show("mode","等待下一轮",GOLD)
+
+    def focus_round(self,s):
+        """Activate only the unique game window, then verify on a later Tk tick."""
+        hwnd=game_handle()
+        requested=s.focus_requested
+        switched=s.focus_switched
+        s.focus_switched=False
+        s.focus_requested=None
+        if requested is not None and requested!=hwnd:
+            raise RuntimeError("游戏窗口已更换，重新定位")
+        minimized=win32gui.IsIconic(hwnd)
+        if not minimized and win32gui.GetForegroundWindow()==hwnd:
+            return True
+        if requested is not None:
+            if not switched:
+                switch_game_window(hwnd)
+                s.focus_requested=hwnd
+                s.focus_switched=True
+                self.report("改用 Windows 窗口切换，等待确认游戏前台",GOLD)
+                self.root.after(1200,self.request,self.epoch)
+                return False
+            reason="未能切回游戏，请检查游戏窗口"
+            e=s.engine
+            if e.manual or e.once or e.boxes_only or not self.prefs.recover:
+                raise RuntimeError(reason)
+            if not self.retry_capture(reason):
+                s.recovery.attempts=0
+                self.show("mode","等待游戏前台",GOLD)
+                self.report("游戏未到前台，30 秒后自动重新切换 · F8 停止",GOLD)
+                self.root.after(30000,self.request,self.epoch)
+            return False
+        if minimized:
+            win32gui.PostMessage(hwnd,win32con.WM_SYSCOMMAND,win32con.SC_RESTORE,0)
+        try:
+            win32gui.SetForegroundWindow(hwnd)
+        except win32gui.error:
+            # Windows may defer activation while restoring the window.
+            log.info("等待 Windows 确认游戏已切回前台")
+        s.focus_requested=hwnd
+        self.show("mode","正在切回游戏",GOLD)
+        self.report("恢复游戏窗口并确认前台" if minimized else "切换到游戏并确认前台",GOLD)
+        self.root.after(700 if minimized else 350,self.request,self.epoch)
+        return False
 
     def request(self,epoch):
         if epoch!=self.epoch:
             return
+        if self.session and self.session.retry_until:
+            self.session.retry_until=0
+            self.show("timer","--:--")
+            self.show("mode","重新识别",GOLD)
         probing=False
         if self.session and self.session.engine.state=="rest":
             engine=self.session.engine
             now=time.monotonic()
             remaining=ceil(engine.wake_at-now)
             if remaining>0:
+                if not self.session.waiting_for_focus:
+                    self.rest_status()
                 self.show("timer",f"{remaining//60:02d}:{remaining%60:02d}")
                 self.history.update(engine)
                 if engine.settings.smart is not True or now<engine.next_probe:
@@ -1113,22 +1359,30 @@ class Monitor:
                 engine.next_probe=now+OBSERVE_INTERVAL
                 probing=True
             else:
-                self.show("timer","00:00")
-                self.show("mode","自动挂机",ACCENT)
+                self.show("timer","--:--")
+                self.session.waiting_for_focus=False
                 self.session.note="等待游戏回到前台"
         if self.session and not probing:
             s=self.session
             if not s.bound:
+                if controls.stop_key():
+                    return self.stop("F8 已停止")
                 try:
+                    if not s.quiet and not self.focus_round(s):
+                        return
                     window=target()
                 except controls.Inactive as err:
                     return self.pause_input(err)
-                except RuntimeError as err:
-                    return self.fault(str(err))
+                except (RuntimeError,win32gui.error) as err:
+                    if not self.retry_capture(str(err)):
+                        self.fault(str(err))
+                    return
                 if win32gui.GetForegroundWindow()!=window[0]:
                     return self.pause_input("等待游戏回到前台 · F8 停止")
             if s.bound and not win32gui.IsWindow(s.bound[0]):
-                return self.fault("游戏窗口已关闭")
+                if not self.retry_capture("游戏窗口已关闭"):
+                    self.fault("游戏窗口已关闭")
+                return
             if s.bound and win32gui.GetForegroundWindow()!=s.bound[0]:
                 return self.pause_input("等待游戏回到前台 · F8 停止")
             if s.quiet:
@@ -1137,6 +1391,8 @@ class Monitor:
                 except controls.Inactive as err:
                     return self.pause_input(err)
             if s.pause_until and not s.pointer_ready():
+                self.show("mode","鼠标接管暂停",GOLD)
+                self.report(s.note)
                 self.root.after(75,self.request,epoch)
                 return
         self.next_check=time.monotonic()+OBSERVE_INTERVAL
@@ -1147,9 +1403,14 @@ class Monitor:
         fast=probing or (self.session is not None and not self.session.waiting
               and self.session.engine.grid_waits<2
               and not (self.session.engine.pending and self.session.engine.waits==3))
+        settle_until=self.session.settle_until if self.session else 0.
         def capture(path,scale,feedback):
             try:
                 opened=opening_feedback(*feedback) if feedback else False
+                # Observe chest animation immediately, but only classify a settled frame.
+                remaining=settle_until-time.monotonic()
+                if remaining>0:
+                    time.sleep(remaining)
                 pic,items=fetch(path,scale,fast,hint)
             except controls.Inactive:
                 raise
@@ -1191,6 +1452,10 @@ class Monitor:
         if epoch!=self.epoch:
             task.cancel()
             return
+        if self.session and getattr(self.tray,"request_stop",False)=="状态栏已停止挂机":
+            task.cancel()
+            self.tray.request_stop=False
+            return self.stop("状态栏已停止挂机")
         if not task.done():
             self.root.after(15,self.poll,epoch,task)
             return
@@ -1210,35 +1475,63 @@ class Monitor:
             if self.session:
                 s=self.session
                 e=s.engine
+                if any(i.kind=="maintenance" for i in items):
+                    if self.planned:
+                        s.engine=self.planned[1]
+                        self.planned=None
+                    return self.fault("服务器维护 · 已停止挂机")
                 previous_plague=e.plague_done
                 if pic.info.get("probe"):
-                    s.recovery.captured(e)
                     blocked={name for name,until in e.retry_at.items() if until>time.monotonic()}
                     reason=wake_reason(View(info["raw"],items,self.factor),e.settings,e.key_probe,blocked)
-                    if reason and win32gui.GetForegroundWindow()==info["window"][0]:
+                    s.recovery.captured(e)
+                    s.waiting_for_focus=bool(reason and s.quiet and win32gui.GetForegroundWindow()!=info["window"][0])
+                    if reason and not s.waiting_for_focus:
                         e.wake_at=time.monotonic()
+                        self.show("timer","--:--")
+                        self.show("mode","准备下一轮",ACCENT)
                         self.report(reason+" · 提前开始下一轮",GOLD)
                     elif reason:
+                        self.show("mode","等待游戏窗口",GOLD)
                         self.report(reason+" · 等待游戏回到前台")
                     else:
+                        self.rest_status()
                         self.report("智能调度 · 等待掉落")
                     self.refresh(items)
                     self.root.after(100 if reason else 1000,self.request,epoch)
                     return
+                s.checkpoint=None
+                s.progress=False
                 if pic.info.get("opened"):
                     e.saw_open=True
                 if self.planned:
-                    s.commit(pic,items,self.factor,self.planned)
-                    self.planned=None
+                    plan,self.planned=self.planned,None
+                    s.commit(pic,items,self.factor,plan)
                     e=s.engine
                 else:
                     self.planned=s.process(pic,items,self.factor)
-                if e.halted and e.retry_view is True:
-                    if self.retry_capture(e.message):
-                        e.halted=e.retry_view=False
+                completed=e.message.startswith(("本轮整理结束","单独开箱结束","背包已满，单独开箱结束"))
+                warning=e.warning if isinstance(e.warning,str) else None
+                map_error=(e.plague_note if self.planned and self.planned[0].key=="chapter" and
+                           self.planned[0].data=="skip" and e.plague_note.startswith("未确认") else None)
+                failed=((e.halted and not completed) or (e.state=="rest" and "未确认" in e.message) or
+                        e.message.startswith("未确认进入 3-10") or map_error)
+                if warning or failed:
+                    reason=(warning or map_error or e.message).split(" · 本轮跳过")[0].split(" · 暂缓")[0]
+                    if self.retry_capture(reason):
                         return
+                    failed_state=e.state
+                    if failed and not completed and e.guard_loot(reason) is True:
+                        self.planned=None
+                        s.note=e.message
+                        save_error(reason,info,items,self.factor,failed_state)
+                        if self.prefs.notify:
+                            self.notify(running_mode(e)+" · "+reason)
+                    if not e.halted:
+                        s.recovery.attempts=0
+                s.checkpoint=None
                 if not e.halted and not s.waiting and not self.planned:
-                    if s.recovery.captured(e):
+                    if s.progress and not warning and not failed and s.recovery.captured(e):
                         self.report("画面已恢复，继续原任务")
                     if e.plague_done!=previous_plague and self.prefs.plague:
                         self.notify("瘟疫之地已结束，已确认返回 3-9")
@@ -1247,11 +1540,10 @@ class Monitor:
                 self.history.update(e,bool(s.pause_until))
                 if e.state!="rest":
                     self.show("timer","--:--")
-                    if not e.manual and not e.boxes_only and not e.once:
-                        mode="3-10 连刷" if e.boss_active else "自动挂机"
-                        if e.plague_phase in ("entering","active","return","check"):
-                            mode="瘟疫之地"
-                        self.show("mode",mode,GOLD)
+                    if s.note.startswith("等待") and not s.note.startswith("等待反馈"):
+                        self.show("mode","等待游戏响应",GOLD)
+                    else:
+                        self.show("mode",running_mode(e),ACCENT)
                 if isinstance(e.warning,str):
                     save_error(e.warning,info,items,self.factor,e.state)
                     self.report(e.warning,GOLD)
@@ -1265,14 +1557,14 @@ class Monitor:
                     if not e.message.startswith("本轮整理结束") and "单独开箱结束" not in e.message and not e.message.endswith("本轮跳过"):
                         save_error(e.message,info,items,self.factor,e.state)
                     self.refresh(items)
-                    if e.message in ("本轮整理结束","单独开箱结束","背包已满，单独开箱结束"):
+                    if completed:
                         return self.stop(e.message)
                     return self.fault(e.message)
-                self.report(s.note,GOLD)
+                self.report(s.note,TEXT)
                 if self.planned:
                     delay=10
                 elif s.pause_until:
-                    self.show("mode","鼠标暂停",GOLD)
+                    self.show("mode","鼠标接管暂停",GOLD)
                     delay=150
                 elif e.state=="rest":
                     for message in s.recovery.end_round(e,self.prefs):
@@ -1281,7 +1573,8 @@ class Monitor:
                         s.quiet.restore(s.bound,s.cursor)
                     s.bound=s.cursor=None
                     s.waiting=True
-                    self.show("mode","回合休息",GOLD)
+                    s.waiting_for_focus=False
+                    self.rest_status()
                     self.show("timer",f"{e.settings.interval:02d}:00")
                     delay=1000
                 elif s.feedback:
@@ -1293,13 +1586,29 @@ class Monitor:
             self.refresh(items)
         except Exception as err:
             if isinstance(err,controls.Inactive):
+                if self.session and self.session.engine.state=="rest" and time.monotonic()<self.session.engine.wake_at:
+                    self.report("休息中 · 暂时无法检查掉落，到点继续",GOLD)
+                    self.root.after(1000,self.request,epoch)
+                    return
                 if self.session:
                     return self.pause_input(err)
                 self.report(str(err),GOLD)
                 self.root.after(5000,self.request,epoch)
                 return
-            if self.session and isinstance(err,CaptureFailure) and self.retry_capture(str(err)):
+            if self.session and self.retry_capture(str(err)):
                 return
+            if isinstance(err,CaptureFailure) and self.session and self.session.bound:
+                s=self.session
+                if not (s.engine.once or s.engine.manual or s.engine.boxes_only):
+                    if self.planned:
+                        s.engine=self.planned[1]
+                        self.planned=None
+                    s.engine.guard_loot(str(err))
+                    s.engine.loot_guard="only"
+                    self.show("mode","仅开箱中 · 等待画面",GOLD)
+                    self.report("采集失败，5 秒后重新检查宝箱",GOLD)
+                    self.root.after(5000,self.request,epoch)
+                    return
             log.exception("操作中止")
             if self.live and self.last_error!=str(err):
                 self.last_error=str(err)

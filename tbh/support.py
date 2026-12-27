@@ -11,13 +11,20 @@ class Preferences:
     plague: bool = False
     hourly: bool = False
     updates: bool = True
+    status_strip: bool = True
+    retry_limit: int = 3
 
     @classmethod
     def load(cls, path):
         try:
             raw = json.loads(path.read_text(encoding="utf8"))
             if isinstance(raw, dict):
-                return cls(**{k: raw[k] for k in cls.__annotations__ if type(raw.get(k)) is bool})
+                prefs=cls()
+                for key,default in asdict(prefs).items():
+                    value=raw.get(key)
+                    if type(value) is type(default) and (key!="retry_limit" or 0<=value<=9999):
+                        setattr(prefs,key,value)
+                return prefs
         except (OSError, ValueError):
             pass
         return cls()
@@ -49,10 +56,10 @@ class Recovery:
         self.last_counts = counts
         return f"近一小时 · 开箱 {opened} 次，估算领取 {items} 件，合成回包 {groups} 组"
 
-    def retry(self):
-        if self.attempts >= len(self.delays):
+    def retry(self, limit=3):
+        if self.attempts >= limit:
             return None
-        delay = self.delays[self.attempts]
+        delay = self.delays[min(self.attempts,len(self.delays)-1)]
         self.attempts += 1
         return delay
 
@@ -65,7 +72,7 @@ class Recovery:
 
     def end_round(self, engine, prefs):
         empty = "钥匙已耗尽" in engine.message
-        skipped = bool(engine.skipped.intersection({"橙", "蓝", "浅"}))
+        skipped = bool(engine.skipped.intersection({"橙", "蓝", "浅", "瘟", "资"}))
         self.stalled = self.stalled+1 if skipped and self.opened == engine.opened else 0
         self.opened = engine.opened
         warnings = []

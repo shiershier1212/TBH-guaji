@@ -14,57 +14,6 @@ class PlagueMap:
     intensity20: bool
     node: bool
     flag: bool
-    level: str
-    width: int
-
-
-def meter(gray, color):
-    """Check /500, the numerator and the purple bar. Never round 449 up."""
-    reference = template("瘟疫之地-折磨-强度20")
-    unknown = ("unknown", -1)
-    if gray.shape != (34, 512) or color.shape != (34, 512, 3):
-        return unknown
-    score, (slash, top) = best(gray, reference[775:797, 307:366])
-    if score < .84 or not 232 <= slash <= 265 or not 3 <= top <= 8:
-        return unknown
-    # The two narrow strips avoid the white counter and its purple outline.
-    b, g, r = np.median(color[[2, 3, 4, 29, 30, 31]], axis=0).T
-    purple = (b-g > 26) & (r-g > 22)
-    # Text can overlap the center. Estimate the edge outside that region.
-    if purple[198] and not purple[314]:
-        return "low", 250
-    width = int(np.count_nonzero(purple))
-    if width > 310:
-        width = 314 + int(np.count_nonzero(purple[314:]))
-    if width and (not purple[1:max(1,width-3)].all() or purple[width+3:].any()):
-        return unknown
-
-    def digit(offset, left):
-        region = gray[:, slash+offset-2:slash+offset+16]
-        return best(region, reference[776:796, left:left+13])[0]
-
-    if width <= 2:
-        # Require exactly one zero before the slash, not merely an empty bar.
-        if (digit(-18,338) >= .84
-                and not (gray[7:26,slash-40:slash-21] > 160).any()
-                and np.max(np.abs(b[20:180]-g[20:180])) < 13):
-            return "empty", 0
-        return unknown
-    if width < 459:
-        return "low", width
-    if not 247 <= slash <= 251:
-        return unknown
-    if width >= 509 and digit(-46,324) >= .82 and min(digit(-32,338),digit(-18,338)) >= .82:
-        return "ready", width
-    if digit(-46,261) < .82:
-        return unknown
-    if digit(-32,275) >= .84:
-        return ("low", width) if width <= 461 else unknown
-    if width < 471 and digit(-32,324) < .82:
-        return unknown
-    if width >= 459 and 35 <= (gray[6:28,slash-18:slash-5] > 165).sum() <= 185:
-        return "ready", width
-    return unknown
 
 
 def read_map(v):
@@ -93,14 +42,15 @@ def read_map(v):
     node = match(288,508,345,564) and match(236,575,395,605)
     flag = best(v.g[y+463:y+546,x+279:x+375],
                 template("传送门-折磨-第3章")[433:473,335:386])[0] > .87
-    level,width = "unknown",-1
-    if match(270,720,360,754) and v.raw.ndim == 3:
-        box = [round(n*v.scale) for n in (x+58,y+769,x+570,y+803)]
-        a,b,c,d = box
-        if d <= v.raw.shape[0] and c <= v.raw.shape[1]:
-            color = cv.resize(v.raw[b:d,a:c,:3],(512,34))
-            level,width = meter(v.g[y+769:y+803,x+58:x+570],color)
-    return PlagueMap(x,y,intensity,node,flag,level,width)
+    # The flag waves. Require its red cloth and the active green node together.
+    if not flag and not node and v.raw.ndim==3:
+        l,t,r,b=[round(n*v.scale) for n in (x+280,y+470,x+375,y+565)]
+        if l>=0 and t>=0 and r<=v.raw.shape[1] and b<=v.raw.shape[0]:
+            blue,green,red=cv.split(cv.resize(v.raw[t:b,l:r,:3],(95,95)).astype(np.int16))
+            cloth=(red>145)&(red-green>85)&(red-blue>55)
+            ring=(green>130)&(green-red>65)&(green-blue>45)
+            flag=bool(cloth[5:54,30:95].sum()>220 and ring[44:95,3:68].sum()>260)
+    return PlagueMap(x,y,intensity,node,flag)
 
 
 def chapter(v):
@@ -130,3 +80,41 @@ def farm_target(v, origin):
     if best(v.g[cy+35:cy+91,cx+5:cx+144],ref[532:570,350:463])[0] < .86:
         return None
     return cx,cy
+
+def pollution(view, info):
+    """Read the 500-point bar relative to the selected map, away from text."""
+    ref=template("瘟疫之地-折磨-强度20")
+    x,y=info.x,info.y
+    crop=view.g[y+765:y+807,x+58:x+570]
+    if crop.shape!=(42,512) or view.raw.ndim!=3:
+        return None
+    score,(slash,top)=best(crop,ref[775:797,307:366])
+    if score<.82 or not 231<=slash<=266 or not 7<=top<=13:
+        return None
+    # Normalize with the same origin as the map detector, including fractional DPI.
+    raw=view.raw if view.scale==1 else cv.resize(view.raw,None,fx=1/view.scale,fy=1/view.scale)
+    bar=raw[y+769:y+803,x+58:x+570,:3]
+    blue,green,red=np.median(bar[[2,3,4,29,30,31]],axis=0).T
+    purple=(blue-green>26)&(red-green>22)
+    gray=(abs(blue-green)<14)&(abs(red-green)<14)&(green>20)&(green<75)
+    if purple[1]:
+        purple[0]=True
+    width=int(purple.sum())
+    if not purple[:width].all() or not gray[width+1:].all():
+        return None
+    estimate=round(width*500/512)
+    # Resolve pixel rounding with recognizable counter digits when available.
+    if 247<=slash<=251:
+        digits=[]
+        for offset in (-46,-32,-18):
+            region=crop[top:top+22,slash+offset-2:slash+offset+15]
+            score,digit=max((best(region,ref[776:796,left:left+13])[0],n)
+                            for n,left in ((4,261),(2,288),(5,324),(0,338)))
+            if score<.91:
+                break
+            digits.append(str(digit))
+        if len(digits)==3:
+            value=int("".join(digits))
+            if abs(value-estimate)<=2:
+                return value
+    return estimate

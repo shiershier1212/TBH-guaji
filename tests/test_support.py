@@ -31,6 +31,66 @@ class SupportTests(unittest.TestCase):
         m.prefs.recover=False
         self.assertFalse(app.Monitor.retry_capture(m,"采集失败"))
 
+    def test_custom_retry_limit_and_stop(self):
+        s=app.Session(app.Settings())
+        m=Mock(session=s,planned=None,prefs=Preferences(retry_limit=5))
+        self.assertFalse(app.Monitor.retry_capture(m,"F8 已停止"))
+        for delay in [2000,5000,10000,10000,10000]:
+            self.assertTrue(app.Monitor.retry_capture(m,"复核失败"))
+            m.root.after.assert_called_with(delay,m.request,m.epoch)
+        self.assertFalse(app.Monitor.retry_capture(m,"复核失败"))
+        s.recovery.captured(s.engine)
+        m.prefs.retry_limit=0
+        self.assertFalse(app.Monitor.retry_capture(m,"复核失败"))
+
+    def test_retry_setting_persists_and_rejects_invalid_types(self):
+        with TemporaryDirectory() as tmp:
+            path=Path(tmp)/"support.json"
+            Preferences(retry_limit=17).save(path)
+            self.assertEqual(Preferences.load(path).retry_limit,17)
+            for value in (True,-1,10000,"3",1.5):
+                path.write_text(json.dumps(dict(retry_limit=value)))
+                self.assertEqual(Preferences.load(path).retry_limit,3)
+
+    def test_return_recheck_retries_without_repeating_merge(self):
+        from tests.test_automation import snap
+        empty,filled,result=map(snap,("魔方-装备空槽","魔方-装备自动填充后","魔方-合成结果"))
+        s=app.Session(app.Settings(store=False,gear=True),manual=True)
+        e=s.engine
+        e.sent(e.step(empty),empty)
+        e.step(filled)
+        e.sent(e.step(filled),filled)
+        e.step(result)
+        self.assertEqual(e.state,"return")
+        action=e.step(result)
+        self.assertEqual(action.key,"back")
+        window=(1,0,0,800,900)
+        s.bound,s.scale,s.waiting=window,1,False
+        m=Mock(session=s,epoch=3,live=True,frames=1,factor=1,prefs=Preferences(retry_limit=1),
+               planned=(action,app.copy.deepcopy(e),0))
+        m.retry_capture.side_effect=lambda reason:app.Monitor.retry_capture(m,reason)
+        m.debug.get.return_value=False
+        task=Mock()
+        info=dict(raw=app.read(app.IMAGES/"魔方-装备空槽.png"),window=window,mode="测试",stamp="00:00:00")
+        task.result.return_value=(app.SimpleNamespace(info=info),empty.items)
+        with patch.object(app.controls,"ensure_front"),patch.object(s,"pointer_ready",return_value=True),patch.object(app.controls,"click") as click:
+            app.Monitor.poll(m,3,task)
+            m.root.after.assert_called_with(2000,m.request,3)
+            click.assert_not_called()
+        self.assertFalse(s.engine.halted)
+        self.assertEqual(s.engine.fused,1)
+        self.assertEqual(s.engine.step(result).key,"back")
+
+    def test_warning_restores_pending_input_for_verification(self):
+        s=app.Session(app.Settings(store=True))
+        s.engine.pending=Action("store","存入",(10,10))
+        s.checkpoint=app.copy.deepcopy(s.engine)
+        s.engine.skip("仓库","结果未确认")
+        m=Mock(session=s,planned=None,prefs=Preferences())
+        self.assertTrue(app.Monitor.retry_capture(m,"结果未确认"))
+        self.assertEqual(s.engine.pending.key,"store")
+        self.assertNotIn("仓库",s.engine.skipped)
+
     def test_unsubmitted_click_is_discarded(self):
         s=app.Session(app.Settings())
         previous=Engine()

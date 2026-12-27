@@ -59,6 +59,8 @@ def delay_ms(engine):
         if engine.pending.key=="store":
             return 350
         return 220 if engine.pending.key in ("merge", "scroll", "boss") else 125
+    if engine.loot_guard and engine.state=="observe":
+        return 2000
     if engine.message.startswith("已检查"):
         return 10
     if engine.plague_phase in ("entering","active") and engine.state=="observe":

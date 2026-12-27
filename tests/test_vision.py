@@ -13,6 +13,44 @@ def values(items,kind):
 
 
 class VisionTests(unittest.TestCase):
+    def test_menu_tooltip_preserves_button_center(self):
+        from tbh.vision import detect_scale, SCALE_STEPS
+        frame=np.zeros((900,1200,3),np.uint8)
+        frame[690:761,1050:1174]=sample("菜单悬停")
+        for percent in SCALE_STEPS:
+            scale=percent/100
+            raw=cv.resize(frame,None,fx=scale,fy=scale)
+            self.assertEqual(detect_scale(raw),scale)
+            button=next(i for i in analyze(raw,scale) if i.kind=="toggle")
+            x,y,w,h=button.box
+            self.assertTrue(button.value)
+            self.assertAlmostEqual(x+w//2,1148*scale,delta=2)
+            self.assertAlmostEqual(y+h//2,735*scale,delta=2)
+
+    def test_shifted_menu_and_missing_individual_entry(self):
+        from tbh.automation import Engine, View
+        for x,y in ((1577,1232),(300,205)):
+            frame=np.zeros((1784,1940,3),np.uint8)
+            for left,top,name in [(1887,1579,"战斗区-菜单开关"),(1278,1232,"仓库入口"),
+                                  (620,480,"材料仓库-一键存入"),(x,y,"魔方入口")]:
+                image=sample(name)
+                h,w=image.shape[:2]
+                frame[top:top+h,left:left+w]=image
+            items=analyze(frame,fast=True)
+            action=Engine().enter(View(frame,items),"魔方")
+            self.assertEqual(action.point,(x+w//2,y+h//2))
+
+    def test_maintenance_overrides_visible_menu(self):
+        frame=np.zeros((900,1200,3),np.uint8)
+        for x,y,name in [(301,257,"服务器维护"),(600,690,"魔方入口")]:
+            image=sample(name)
+            h,w=image.shape[:2]
+            frame[y:y+h,x:x+w]=image
+        for scale in (.75,1,1.25):
+            items=analyze(cv.resize(frame,None,fx=scale,fy=scale),scale,fast=True)
+            self.assertEqual([i.kind for i in items],["maintenance"])
+            self.assertIn("服务器维护",advice(items))
+
     def test_fast_scan_matches_full_scan(self):
         frame=np.zeros((1784,1940,3),np.uint8)
         for x,y,img in [(1887,1579,sample("战斗区-菜单开关")),

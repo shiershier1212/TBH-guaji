@@ -16,9 +16,15 @@ Windows 桌面助手。通过游戏画面识别宝箱、背包和魔方，支持
 
 ![控制台](docs/控制台.png)
 
+收至托盘后，左键恢复窗口，右键可开始挂机、整理一轮、停止或退出。普通模式每轮开始时会尝试将游戏切回前台，低打扰模式保留手动切换。
+
+## 自动估价
+
+打开游戏仓库的「装饰材料」，点击助手的「自动估价」。助手在本机读取当前可见的材料和数量，滚动后重新估算。仅支持这一分类，其他物品可用「手动查价」。行情取自 [TBHIndex](https://tbhindex.com/) 的批量最低挂售价，按美元显示，无法匹配的格子不计入小计。估价不控制鼠标、不上传截图、不交易。
+
 ## 恢复、通知与收益
 
-- 在「设置与更新」中开关画面重试和 Windows 通知。异常停止提醒默认开启，钥匙耗尽、瘟疫结束和每小时收益摘要可单独开启。
+- 在「设置与更新」中可输入任务报错后的重试次数（默认 3 次，0 次关闭），也可开关 Windows 通知。异常停止提醒默认开启，钥匙耗尽、瘟疫结束和每小时收益摘要可单独开启。
 - 「收益统计」可按本次、今日、近七天或累计查看，支持比较各方案的效率和五类物品的合成回包组数。
 - 默认启动时访问 GitHub Releases 检查正式版本，可关闭。发现新版后手动下载，校验 SHA256 通过后另存为 EXE。程序不会自动安装、替换或运行新版。
 
@@ -30,7 +36,7 @@ Windows 桌面助手。通过游戏画面识别宝箱、背包和魔方，支持
 
 ## 从源码打包
 
-在 Windows x64 安装带 Tk 的 Python 3.14，确认终端能运行 `python --version`。完整解压源码，关闭要被覆盖的旧版 EXE，双击根目录的 **`build.bat`**。首次运行需要联网，脚本会创建或复用 `.venv`，安装依赖，运行测试，打包成功后打开 `dist/`。可单独复制 `dist/TBH挂机助手.exe`。
+在 Windows x64 安装带 Tk 的 Python 3.14，确认终端能运行 `python --version`。完整解压源码，双击根目录的 **`build.bat`**。首次运行需要联网，脚本会创建或复用 `.venv`，安装依赖，运行测试，打包成功后打开 `dist/`。新包生成后会关闭本项目中的旧助手，清理根目录、`build/` 和 `dist/` 中的助手旧包，仅保留 `dist/TBH挂机助手.exe`。
 
 也可以在项目根目录的 PowerShell 中逐步执行。
 
@@ -67,6 +73,8 @@ python -m venv .venv
 
 | 项目 | 借鉴的设计 |
 | --- | --- |
+| [buguniaoOVO/TBHHelper](https://github.com/buguniaoOVO/TBHHelper) | 参考批量读取 TBHIndex 订单簿并按 Steam 市场名称匹配最低挂售价的做法。 |
+| [nidea1/task-bar-trade-center](https://github.com/nidea1/task-bar-trade-center) | 参考多语言物品目录，核对装饰材料的中文名、英文名和品质。 |
 | [FaithlessKnight/TaskbarHero-Harvest](https://github.com/FaithlessKnight/TaskbarHero-Harvest) | 在物品转移后核对操作结果。本助手会对比存材料前后的堆叠数量，无法确认变化时将结果记为未知。 |
 | [Marcus-Xu-04/MAA-Task-Bar-Hero](https://github.com/Marcus-Xu-04/MAA-Task-Bar-Hero) | 按实际关卡状态安排任务。本助手会在点击后核对是否进入 3-10，战斗中优先领取橙色宝箱，返回 3-9 后再检查钥匙。 |
 | [LucasSpinola/task-hero-auto](https://github.com/LucasSpinola/task-hero-auto) | 用户操作鼠标时暂停自动点击，并为开箱、存材料和合成提供独立快捷键。 |

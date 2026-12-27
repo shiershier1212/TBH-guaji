@@ -105,17 +105,27 @@ def click(window, action, frame, target, initial, quiet=None):
             raise PointerMoved(dest)
         if gui.WindowFromPoint(dest)==hwnd:
             break
-    if action.key=="boss":
+    if action.key in ("boss","scroll","key_scroll"):
+        # Let the map receive hover before sending wheel input.
         time.sleep(.20)
     ensure_front(window,target,action.point)
     if api.GetCursorPos()!=dest:
         raise PointerMoved(dest)
     if quiet:
         quiet.check()
-    if action.key=="scroll":
-        api.mouse_event(con.MOUSEEVENTF_WHEEL,0,0,120,0)
-        if quiet:
-            quiet.own_input()
+    if action.key in ("scroll","key_scroll"):
+        downward=action.key=="key_scroll"
+        for tick in range(4 if downward else (action.data or 1)):
+            if tick:
+                time.sleep(.18)
+                ensure_front(window,target,action.point)
+                if api.GetCursorPos()!=dest:
+                    raise PointerMoved(dest)
+                if quiet:
+                    quiet.check()
+            api.mouse_event(con.MOUSEEVENTF_WHEEL,0,0,-120 if downward else 120,0)
+            if quiet:
+                quiet.own_input()
         return dest
     down,up=((con.MOUSEEVENTF_RIGHTDOWN,con.MOUSEEVENTF_RIGHTUP) if action.right
              else (con.MOUSEEVENTF_LEFTDOWN,con.MOUSEEVENTF_LEFTUP))

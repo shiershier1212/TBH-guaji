@@ -63,9 +63,12 @@ class Flow(unittest.TestCase):
         self.send(e,self.box,"open")
         e.saw_open=True
         e.step(empty)
+        self.send(e,stash,"store")
+        e.step(stash)
+        e.step(stash)
         self.assertIsNone(e.step(empty))
         self.assertTrue(e.halted)
-        self.assertEqual((e.opened,e.deposits,e.rounds,e.wake_at),(2,1,1,0))
+        self.assertEqual((e.opened,e.deposits,e.rounds,e.wake_at),(2,2,1,0))
 
     def test_once_ignores_boss_priority(self):
         e=Engine(Settings(boss=True),once=True)
@@ -93,9 +96,11 @@ class Flow(unittest.TestCase):
         self.assertTrue(self.send(e,self.box,"open").right)
         e.saw_open=True
         e.step(stash)
-        e.step(stash)
+        self.send(e,stash,"store")
+        for _ in range(3):
+            e.step(stash)
         self.assertTrue(e.halted)
-        self.assertEqual(e.deposits,1)
+        self.assertEqual(e.deposits,2)
 
     def test_only_boxes_button_and_single_store_shortcut(self):
         from unittest.mock import Mock
@@ -120,8 +125,11 @@ class Flow(unittest.TestCase):
             self.send(e,with_items(empty,Finding("chest","蓝色宝箱",(10,10,60,60),1,count)),"open")
             e.saw_open=True
             e.step(empty)
-        self.assertIsNone(e.step(stash))
-        self.assertEqual((e.deposits,e.opened,e.state),(1,2,"rest"))
+        self.send(e,stash,"store")
+        for _ in range(3):
+            e.step(stash)
+        self.assertEqual((e.deposits,e.opened,e.state),(2,2,"rest"))
+        self.assertEqual(e.batch.new_items,2)
 
     def test_reopen_after_merge_does_not_repeat_it(self):
         e=Engine(Settings(store=False,gear=True),True)
@@ -178,10 +186,13 @@ class Flow(unittest.TestCase):
             self.assertTrue(self.send(e,self.box,"open").right)
             e.saw_open=True
             e.step(empty)
+        stash=with_items(self.stash,self.toggle)
+        self.send(e,stash,"store")
+        e.step(stash)
         self.send(e,empty,"fill")
         for _ in range(4):
             e.step(empty)
-        self.assertEqual(e.deposits,0)
+        self.assertEqual(e.deposits,1)
         self.assertIsNone(e.step(empty,100))
         self.assertEqual(e.state,"rest")
         self.assertIsNone(e.step(self.box,699.99))
@@ -201,9 +212,12 @@ class Flow(unittest.TestCase):
         self.send(e,self.box,"open")
         e.saw_open=True
         e.step(empty)
-        e.step(empty)
+        stash=with_items(self.stash,self.toggle)
+        self.send(e,stash,"store")
+        for _ in range(3):
+            e.step(stash)
         self.assertEqual(e.state,"rest")
-        self.assertEqual(e.deposits,1)
+        self.assertEqual(e.deposits,2)
 
     def test_manual_returns_existing_inputs_before_fresh_fill(self):
         for v in [self.filled,self.partial]:
@@ -423,6 +437,31 @@ class Flow(unittest.TestCase):
         e.step(self.base)
         self.assertEqual(e.fused,5)
         self.send(e,self.box,"open")
+
+    def test_return_after_transient_fusion_effect(self):
+        e=Engine(Settings(store=False,gear=True),manual=True)
+        self.send(e,self.base,"fill")
+        e.step(self.filled)
+        self.send(e,self.filled,"merge")
+        with patch.object(self.result,"region",return_value=255-self.result.region()):
+            e.step(self.result)
+        self.assertIsNone(e.step(self.result))
+        self.assertFalse(e.halted)
+        self.send(e,self.result,"back")
+        self.assertEqual(e.fused,1)
+
+    def test_return_still_requires_filter_and_center(self):
+        for method,value,reason in (("filter_mark",255-self.result.filter_mark(),"等级过滤"),
+                                    ("center_only",False,"中心单件")):
+            e=Engine(Settings(store=False,gear=True),manual=True)
+            self.send(e,self.base,"fill")
+            e.step(self.filled)
+            self.send(e,self.filled,"merge")
+            e.step(self.result)
+            with patch.object(self.result,method,return_value=value):
+                self.assertIsNone(e.step(self.result))
+            self.assertTrue(e.halted)
+            self.assertIn(reason,e.message)
 
     def test_return_timeout(self):
         e=Engine(Settings(store=False,gear=True),True)
